@@ -4,7 +4,12 @@ project(Thunder)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs)
+# Point CMake to your in-project precompiled OpenCV configuration
+# Adjust this path if you name the folder differently
+set(OpenCV_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/opencv" CACHE PATH "Path to local OpenCVConfig.cmake")
+
+# Require the specific modules built for Thunder
+find_package(OpenCV REQUIRED COMPONENTS core imgproc features2d objdetect photo)
 find_package(OpenCV QUIET COMPONENTS img_hash)
 
 list(FIND OpenCV_LIBS "opencv_img_hash" _img_hash_idx)
