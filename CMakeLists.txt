@@ -1,15 +1,25 @@
 cmake_minimum_required(VERSION 4.3)
+
 project(Thunder)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# Point CMake to your in-project precompiled OpenCV configuration
-# Adjust this path if you name the folder differently
-set(OpenCV_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/opencv" CACHE PATH "Path to local OpenCVConfig.cmake")
+# Point CMake to the in-project OpenCV configuration.
+set(OpenCV_DIR
+        "${CMAKE_CURRENT_SOURCE_DIR}/vendor/opencv/lib64/cmake/opencv4"
+)
 
-# Require the specific modules built for Thunder
-find_package(OpenCV REQUIRED COMPONENTS core imgproc features2d objdetect photo)
+# Required OpenCV components.
+find_package(OpenCV REQUIRED COMPONENTS
+        core
+        imgproc
+        features2d
+        objdetect
+        photo
+)
+
+# Optional component.
 find_package(OpenCV QUIET COMPONENTS img_hash)
 
 list(FIND OpenCV_LIBS "opencv_img_hash" _img_hash_idx)
@@ -25,15 +35,26 @@ add_library(Thunder SHARED
         src/image_impl.hpp
         include/thunder/hash_compute.hpp
         src/hash_compute.cpp
-        src/hash_compute_impl.hpp)
+        src/hash_compute_impl.hpp
+)
 
 target_include_directories(Thunder
-        PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
-        PRIVATE ${OpenCV_INCLUDE_DIRS})
+        PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
 
-target_link_libraries(Thunder PRIVATE ${OpenCV_LIBS})
+        PRIVATE
+        "${OpenCV_INCLUDE_DIRS}"
+)
 
-target_compile_definitions(Thunder PRIVATE THUNDER_HAS_IMG_HASH=${THUNDER_HAS_IMG_HASH})
+target_link_libraries(Thunder
+        PRIVATE
+        ${OpenCV_LIBS}
+)
+
+target_compile_definitions(Thunder
+        PRIVATE
+        THUNDER_HAS_IMG_HASH=${THUNDER_HAS_IMG_HASH}
+)
 
 set_target_properties(Thunder PROPERTIES
         CXX_VISIBILITY_PRESET hidden
