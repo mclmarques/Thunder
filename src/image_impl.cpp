@@ -4,7 +4,6 @@
 #include <utility>
 
 #include "opencv2/core/mat.hpp"
-#include "thunder/image.hpp"
 
 namespace thunder {
 

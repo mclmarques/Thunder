@@ -82,12 +82,11 @@ class UnsupportedDeclaration(Exception):
     disagree about what's wrappable.
     """
 
-
 def build_wrapper_spec(
-    fn: ParsedFunction,
-    *,
-    op_overrides: dict[str, str] | None = None,
-    guard_macro: str | None = None,
+        fn: ParsedFunction,
+        *,
+        op_overrides: dict[str, str] | None = None,
+        guard_macro: str | None = None,
 ) -> WrapperSpec:
     if fn.return_type not in ("void", "") and resolve_type_rule(fn.return_type) is None:
         raise UnsupportedDeclaration(f"{fn.dotted_name}: unmapped return {fn.return_type!r}")
@@ -125,7 +124,7 @@ def build_wrapper_spec(
         image_params=image_params,
         scalar_params=scalar_params,
         return_rule=return_rule,
-        cpp_call=f"cv::{fn.short_name}({', '.join(call_args)})",
-        includes={f"opencv2/{fn.module}.hpp"},
+        cpp_call=f"{'::'.join(fn.namespace_parts)}({', '.join(call_args)})",
+        includes={fn.header} if fn.header else {f"opencv2/{fn.module}.hpp"},
         guard_macro=guard_macro,
     )

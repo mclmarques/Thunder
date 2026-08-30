@@ -53,9 +53,9 @@ DECL_MOD_CONST_METHOD = "/C"
 
 @dataclass(frozen=True)
 class ParsedArg:
-    cpp_type: str  # normalized token, e.g. "Mat", "int", "vector_Point2f"
+    cpp_type: str
     name: str
-    default: Optional[str] = None  # "" from the parser is normalized to None
+    default: Optional[str] = None
     modifiers: tuple[str, ...] = ()
 
     @property
@@ -97,6 +97,7 @@ class ParsedFunction:
     modifiers: tuple[str, ...] = ()
     original_return_type: Optional[str] = None
     module: str = ""  # filled in by the caller (core/imgproc/features2d/...), not by hdr_parser
+    header: str = ""  # NEW — the exact header this decl came from
     docstring: Optional[str] = None
 
     # --- derived, convenience only -----------------------------------
@@ -133,9 +134,9 @@ class ParsedFunction:
         return self.class_name is None and not self.is_class_declaration
 
     @classmethod
-    def from_raw(cls, raw: list[Any], module: str) -> "ParsedFunction":
+    def from_raw(cls, raw: list[Any], module: str, header: str = "") -> "ParsedFunction":
         dotted_name, return_type, modifiers, args, original_return_type, docstring = (
-            list(raw) + [None] * (6 - len(raw))
+                list(raw) + [None] * (6 - len(raw))
         )[:6]
         return cls(
             dotted_name=dotted_name,
@@ -144,6 +145,7 @@ class ParsedFunction:
             modifiers=tuple(modifiers or ()),
             original_return_type=original_return_type,
             module=module,
+            header=header,
             docstring=docstring,
         )
 

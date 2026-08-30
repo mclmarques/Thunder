@@ -40,6 +40,7 @@ HEADER_TEMPLATE = """\
 // Source module: {module}   OpenCV tag: {opencv_tag}
 
 #include "thunder/image.hpp"
+#include "thunder/wrapper_result.hpp"
 #include "image_impl.hpp"
 {includes}
 
@@ -66,10 +67,9 @@ FUNC_DECL = "thunder::WrapperResult op_{op_id}({params});"
 FUNC_DEF = """\
 thunder::WrapperResult op_{op_id}({params}) {{
 {locals}
-    auto result_ = {cpp_call};
+{call_stmt}
     return {wrap_result};
 }}"""
-
 
 def _signature_params(spec: WrapperSpec) -> str:
     parts = ["const std::vector<thunder::Image>& images", "thunder::ImageRegistry& reg"]
@@ -86,9 +86,15 @@ def _wrap_result(spec: WrapperSpec) -> str:
     if spec.return_rule is None:
         return "thunder::WrapperResult{}"
     if spec.output_is_image:
-        return spec.return_rule.from_cpp_expr.format(src="result_")
-    return f"thunder::WrapperResult::fromData({spec.return_rule.from_cpp_expr.format(src='result_')})"
+        image_expr = spec.return_rule.from_cpp_expr.format(src="result_")
+        return f"thunder::WrapperResult::fromImage({image_expr})"
+    data_expr = spec.return_rule.from_cpp_expr.format(src="result_")
+    return f"thunder::WrapperResult::fromData({data_expr})"
 
+def _call_stmt(spec: WrapperSpec) -> str:
+    if spec.return_rule is None:
+        return f"    {spec.cpp_call};"
+    return f"    auto result_ = {spec.cpp_call};"
 
 def render_module(specs: Iterable[WrapperSpec], module: str, opencv_tag: str) -> tuple[str, str]:
     specs = list(specs)
@@ -102,7 +108,7 @@ def render_module(specs: Iterable[WrapperSpec], module: str, opencv_tag: str) ->
             "op_id": spec.op_id,
             "params": params,
             "locals": _locals(spec),
-            "cpp_call": spec.cpp_call,
+            "call_stmt": _call_stmt(spec),
             "wrap_result": _wrap_result(spec),
         }
         decl = FUNC_DECL.format(op_id=spec.op_id, params=params)

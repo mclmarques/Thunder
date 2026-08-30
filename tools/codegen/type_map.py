@@ -51,30 +51,30 @@ TYPE_RULES: dict[str, TypeRule] = {
         requires_registry=True,
     ),
     "bool": TypeRule("bool", "boolean", "bool", "{src}", "{src}"),
-    "int": TypeRule("int", "number", "int", "{src}", "{src}"),
-    "float": TypeRule("float", "number", "float", "{src}", "{src}"),
+    "int": TypeRule("int", "number", "int", "{src}", "static_cast<double>({src})"),
+    "float": TypeRule("float", "number", "float", "{src}", "static_cast<double>({src})"),
     "double": TypeRule("double", "number", "double", "{src}", "{src}"),
-    "size_t": TypeRule("size_t", "number", "size_t", "{src}", "{src}"),
+    "size_t": TypeRule("size_t", "number", "size_t", "{src}", "static_cast<double>({src})"),
     "String": TypeRule("String", "string", "const std::string&", "{src}", "{src}"),
     "Size": TypeRule(
         "Size", "table", "cv::Size",
         "cv::Size(static_cast<int>({src}.width), static_cast<int>({src}.height))",
-        "{src}",
+        "std::vector<double>{{static_cast<double>({src}.width), static_cast<double>({src}.height)}}",
     ),
     "Scalar": TypeRule(
         "Scalar", "table", "cv::Scalar",
         "cv::Scalar({src}[0], {src}[1], {src}[2], {src}[3])",
-        "{src}",
+        "std::vector<double>{{{src}[0], {src}[1], {src}[2], {src}[3]}}",
     ),
     "Point": TypeRule(
         "Point", "table", "cv::Point",
         "cv::Point(static_cast<int>({src}.x), static_cast<int>({src}.y))",
-        "{src}",
+        "std::vector<double>{{static_cast<double>({src}.x), static_cast<double>({src}.y)}}",
     ),
     "Rect": TypeRule(
         "Rect", "table", "cv::Rect",
         "cv::Rect({src}.x, {src}.y, {src}.width, {src}.height)",
-        "{src}",
+        "std::vector<double>{{static_cast<double>({src}.x), static_cast<double>({src}.y), static_cast<double>({src}.width), static_cast<double>({src}.height)}}",
     ),
     # Vectors of scalars pass through mostly mechanically; vectors of Mat need
     # the registry and are handled specially in ir.py rather than as one rule.

@@ -129,22 +129,43 @@ def enumerate_headers(header_root: Path, module: str) -> list[Path]:
     return headers
 
 
-def parse_module(
-        hdr_parser_module, headers: list[Path], module: str
-) -> list[ParsedFunction]:
+def _relative_include_path(header: Path) -> str:
+    """'#include <...>' form, relative to the opencv2/ dir it lives under."""
+    parts = header.parts
+    if "opencv2" in parts:
+        idx = parts.index("opencv2")
+        return "/".join(parts[idx:])
+    return header.name
+
+def parse_module(hdr_parser_module, headers: list[Path], module: str) -> list[ParsedFunction]:
     parser = hdr_parser_module.CppHeaderParser()
     functions: list[ParsedFunction] = []
     for header in headers:
+        rel_include = _relative_include_path(header)
         for raw_decl in parser.parse(str(header)):
-            # hdr_parser also returns enum declarations. Their fourth field
-            # contains enum-member records, not function-argument records,
-            # so they must not be passed through ParsedFunction.from_raw().
-            # Enums are not callable wrapper candidates anyway.
             if raw_decl[0].startswith("enum "):
                 continue
-            functions.append(ParsedFunction.from_raw(raw_decl, module=module))
+            functions.append(ParsedFunction.from_raw(raw_decl, module=module, header=rel_include))
     return functions
 
+def _dedupe_op_ids(specs: list) -> list[tuple]:
+    """Two distinct OpenCV overloads can render to an identical generated
+    signature — image params are erased into the shared `images` vector,
+    so only scalar params show up in the emitted C++ signature/name. When
+    that happens, auto-suffix so both still compile; logged for review,
+    since '_2' isn't a great permanent name — a real op_overrides entry
+    is better once you've looked at what collided."""
+    seen: dict[str, int] = {}
+    renamed = []
+    for spec in specs:
+        count = seen.get(spec.op_id, 0) + 1
+        seen[spec.op_id] = count
+        if count > 1:
+            original = spec.op_id
+            spec.op_id = f"{original}_{count}"
+            renamed.append((spec, f"{spec.source.dotted_name}: {original} -> {spec.op_id} "
+                                  f"(scalar-signature collided with an earlier overload)"))
+    return renamed
 
 def run_module(
         module: str,
@@ -175,13 +196,17 @@ def run_module(
 
     filtered = filter_module(decls.functions, decls.known_class_dotted_names())
     print(f"  filtered: {len(filtered.accepted)} kept, {len(filtered.rejected)} rejected")
-
+    
     specs = []
     build_errors = []
     for fn in filtered.accepted:
         try:
             specs.append(
-                build_wrapper_spec(fn, op_overrides=op_overrides, guard_macro=guard_macro)
+                build_wrapper_spec(
+                    fn,
+                    op_overrides=op_overrides,
+                    guard_macro=guard_macro,
+                )
             )
         except UnsupportedDeclaration as exc:
             build_errors.append(str(exc))
@@ -191,6 +216,13 @@ def run_module(
               f"sync with type_map.py — treat as a bug, not expected output):")
         for msg in build_errors[:10]:
             print(f"       {msg}")
+
+    collisions = _dedupe_op_ids(specs)
+    if collisions:
+        print(f"  !! {len(collisions)} op_id collision(s) auto-renamed (see {module}.collisions.txt)")
+        (PARSED_DIR / f"{module}.collisions.txt").write_text(
+            "\n".join(note for _, note in collisions)
+        )
 
     hpp, cpp = write_module(specs, module, opencv_tag, GENERATED_DIR)
     print(f"  emitted:  {hpp.name}, {cpp.name}  ({len(specs)} ops)")
