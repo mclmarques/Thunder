@@ -31,16 +31,35 @@ endif()
 
 # 1. Automatically grab all generated .cpp files so you don't have to update this
 #    every time you run the python pipeline for a new module.
-file(GLOB GENERATED_SOURCES "src/generated/*_generated.cpp")
+#    CONFIGURE_DEPENDS added: without it, CMake only re-runs this glob when you
+#    manually re-run `cmake`, so a freshly-generated module wouldn't show up
+#    until then. With it, a plain rebuild notices the new file too.
+file(GLOB GENERATED_SOURCES CONFIGURE_DEPENDS "src/generated/*_generated.cpp")
 
-# 2. Add the generated sources to the target
+# 1b. Same idea for include/thunder/*.hpp — these aren't required for the
+#     build (headers don't need to be listed as sources to compile), but
+#     src/image_impl.hpp was already listed below for IDE visibility, so
+#     the new public headers get the same treatment rather than being
+#     invisible to CLion's project tree / "find usages".
+file(GLOB THUNDER_PUBLIC_HEADERS CONFIGURE_DEPENDS "include/thunder/*.hpp")
+
+# 2. Add the generated sources to the target.
+#    image_impl.cpp is new — image_impl.hpp only had declarations before;
+#    without its .cpp, ImageRegistry/toMat/fromMat are declared but never
+#    defined, so anything calling them (every generated op) fails to link.
 add_library(Thunder SHARED
         src/image_impl.hpp
+        src/image_impl.cpp
+        ${THUNDER_PUBLIC_HEADERS}
         ${GENERATED_SOURCES}
 )
 
 target_include_directories(Thunder
         PUBLIC
+        # include/thunder/image.hpp and include/thunder/wrapper_result.hpp
+        # both resolve through this already — no path changes needed here,
+        # `#include "thunder/image.hpp"` was always going to find them once
+        # the files existed.
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
 
         PRIVATE
