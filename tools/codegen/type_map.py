@@ -37,6 +37,7 @@ class TypeRule:
     from_cpp_expr: Optional[str] = None  # native C++ value -> wrapper output, for return types
     requires_registry: bool = False  # true for Mat/Image: needs `ImageRegistry& reg` in scope
     excluded: bool = False
+    cpp_local_type: str = ""
 
 
 # The core registry. Deliberately small and explicit rather than "clever" —
@@ -49,38 +50,50 @@ TYPE_RULES: dict[str, TypeRule] = {
         to_cpp_expr="thunder::toMat({src}, reg)",
         from_cpp_expr="thunder::fromMat({src}, reg)",
         requires_registry=True,
+        cpp_local_type="cv::Mat",
     ),
-    "bool": TypeRule("bool", "boolean", "bool", "{src}", "{src}"),
-    "int": TypeRule("int", "number", "int", "{src}", "static_cast<double>({src})"),
-    "float": TypeRule("float", "number", "float", "{src}", "static_cast<double>({src})"),
-    "double": TypeRule("double", "number", "double", "{src}", "{src}"),
-    "size_t": TypeRule("size_t", "number", "size_t", "{src}", "static_cast<double>({src})"),
-    "String": TypeRule("String", "string", "const std::string&", "{src}", "{src}"),
+    "bool": TypeRule("bool", "boolean", "bool", "{src}", "{src}",
+                     cpp_local_type="bool"),
+    "int": TypeRule("int", "number", "int", "{src}", "static_cast<double>({src})",
+                    cpp_local_type="int"),
+    "float": TypeRule("float", "number", "float", "{src}", "static_cast<double>({src})",
+                      cpp_local_type="float"),
+    "double": TypeRule("double", "number", "double", "{src}", "{src}",
+                       cpp_local_type="double"),
+    "size_t": TypeRule("size_t", "number", "size_t", "{src}", "static_cast<double>({src})",
+                       cpp_local_type="size_t"),
+    "String": TypeRule("String", "string", "const std::string&", "{src}", "{src}",
+                       cpp_local_type="std::string"),
     "Size": TypeRule(
         "Size", "table", "cv::Size",
         "cv::Size(static_cast<int>({src}.width), static_cast<int>({src}.height))",
         "std::vector<double>{{static_cast<double>({src}.width), static_cast<double>({src}.height)}}",
+        cpp_local_type="cv::Size",
     ),
     "Scalar": TypeRule(
         "Scalar", "table", "cv::Scalar",
         "cv::Scalar({src}[0], {src}[1], {src}[2], {src}[3])",
         "std::vector<double>{{{src}[0], {src}[1], {src}[2], {src}[3]}}",
+        cpp_local_type="cv::Scalar",
     ),
     "Point": TypeRule(
         "Point", "table", "cv::Point",
         "cv::Point(static_cast<int>({src}.x), static_cast<int>({src}.y))",
         "std::vector<double>{{static_cast<double>({src}.x), static_cast<double>({src}.y)}}",
+        cpp_local_type="cv::Point",
     ),
     "Rect": TypeRule(
         "Rect", "table", "cv::Rect",
         "cv::Rect({src}.x, {src}.y, {src}.width, {src}.height)",
         "std::vector<double>{{static_cast<double>({src}.x), static_cast<double>({src}.y), static_cast<double>({src}.width), static_cast<double>({src}.height)}}",
+        cpp_local_type="cv::Rect",
     ),
-    # Vectors of scalars pass through mostly mechanically; vectors of Mat need
-    # the registry and are handled specially in ir.py rather than as one rule.
-    "vector_int": TypeRule("vector_int", "table", "std::vector<int>", "{src}", "{src}"),
-    "vector_float": TypeRule("vector_float", "table", "std::vector<float>", "{src}", "{src}"),
-    "vector_double": TypeRule("vector_double", "table", "std::vector<double>", "{src}", "{src}"),
+    "vector_int": TypeRule("vector_int", "table", "std::vector<int>", "{src}", "{src}",
+                           cpp_local_type="std::vector<int>"),
+    "vector_float": TypeRule("vector_float", "table", "std::vector<float>", "{src}", "{src}",
+                             cpp_local_type="std::vector<float>"),
+    "vector_double": TypeRule("vector_double", "table", "std::vector<double>", "{src}", "{src}",
+                              cpp_local_type="std::vector<double>"),
 }
 
 

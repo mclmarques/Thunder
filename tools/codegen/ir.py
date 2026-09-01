@@ -25,6 +25,19 @@ from typing import Optional
 from schema import ParsedArg, ParsedFunction
 from type_map import TypeRule, resolve_type_rule
 
+from typing import Literal, Optional
+
+Direction = Literal["in", "out", "inout"]
+
+
+@dataclass
+class WrapperParam:
+    name: str
+    rule: TypeRule
+    direction: Direction = "in"
+    cpp_local_decl: str = ""
+    call_expr: str = ""
+
 _NON_ALNUM = re.compile(r"[^A-Za-z0-9]+")
 
 
@@ -44,14 +57,13 @@ def build_op_id(fn: ParsedFunction, overrides: dict[str, str] | None = None) -> 
     s = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", s)
     return s.upper()
 
-
-@dataclass
-class WrapperParam:
-    name: str
-    rule: TypeRule
-    cpp_local_decl: str  # e.g. "cv::Mat img0 = thunder::toMat(images[0], reg);"
-    call_expr: str  # e.g. "img0" — what goes inside the cv::Fn(...) call
-
+def _pass_by_reference(arg: ParsedArg, rule: TypeRule) -> bool:
+    """Decides call-site syntax for an out/inout param:
+    True  -> pass the local by name:  foo_        (binds to a C++ reference,
+             or to Mat's OutputArray/InputOutputArray proxy)
+    False -> pass the local's address: &foo_       (a genuine C pointer param)
+    """
+    return rule.requires_registry or arg.is_reference
 
 @dataclass
 class WrapperSpec:
@@ -73,6 +85,33 @@ class WrapperSpec:
     def output_is_data(self) -> bool:
         return self.return_rule is not None and self.return_rule.cpp_type != "Mat"
 
+    @property
+    def output_params(self) -> list[WrapperParam]:
+        return [p for p in (self.image_params + self.scalar_params)
+                if p.direction in ("out", "inout")]
+
+    @property
+    def has_output_params(self) -> bool:
+        return bool(self.output_params)
+
+    @property
+    def image_output_param(self) -> Optional[WrapperParam]:
+        matches = [p for p in self.output_params if p.rule.requires_registry]
+        return matches[0] if matches else None
+
+    @property
+    def scalar_output_params(self) -> list[WrapperParam]:
+        return [p for p in self.output_params if not p.rule.requires_registry]
+
+    @property
+    def primary_image_source(self) -> Optional[str]:
+        """'return' | 'param' | None — where this op's single Image (if any) comes from."""
+        if self.output_is_image:
+            return "return"
+        if self.image_output_param is not None:
+            return "param"
+        return None
+
 
 class UnsupportedDeclaration(Exception):
     """Raised for a decl that passed filters.py but still can't build an IR node.
@@ -81,6 +120,14 @@ class UnsupportedDeclaration(Exception):
     a hard error rather than a silent skip, since it means the two stages
     disagree about what's wrappable.
     """
+
+def _direction_of(arg: ParsedArg) -> Direction:
+    if arg.is_input_output:
+        return "inout"
+    if arg.is_output:
+        return "out"
+    return "in"
+
 
 def build_wrapper_spec(
         fn: ParsedFunction,
@@ -94,6 +141,7 @@ def build_wrapper_spec(
     image_params: list[WrapperParam] = []
     scalar_params: list[WrapperParam] = []
     call_args: list[str] = []
+    image_producers = 0  # guards against the multi-image case — see below
 
     image_idx = 0
     for arg in fn.args:
@@ -103,19 +151,56 @@ def build_wrapper_spec(
                 f"{fn.dotted_name}: unmapped arg {arg.name}:{arg.cpp_type!r}"
             )
 
+        direction = _direction_of(arg)
         local_name = f"{arg.name}_"
-        if rule.requires_registry:
-            src = f"images[{image_idx}]"
-            image_idx += 1
-        else:
-            src = arg.name
 
-        decl = f"auto {local_name} = {rule.to_cpp_expr.format(src=src)};"
-        param = WrapperParam(name=arg.name, rule=rule, cpp_local_decl=decl, call_expr=local_name)
-        call_args.append(local_name)
+        if direction == "in":
+            if rule.requires_registry:
+                src = f"images[{image_idx}]"
+                image_idx += 1
+            else:
+                src = arg.name
+            decl = f"auto {local_name} = {rule.to_cpp_expr.format(src=src)};"
+            call_expr = local_name
+
+        elif direction == "inout":
+            # Caller supplies a starting value — same source as `in` — but
+            # the final value also gets reported back (see WrapperSpec
+            # .output_params). Mutated in place, so it needs a named,
+            # writable local rather than `auto` bound to a temporary.
+            if rule.requires_registry:
+                src = f"images[{image_idx}]"
+                image_idx += 1
+                decl = f"cv::Mat {local_name} = {rule.to_cpp_expr.format(src=src)};"
+            else:
+                decl = f"{rule.cpp_local_type} {local_name} = {rule.to_cpp_expr.format(src=arg.name)};"
+            call_expr = local_name if _pass_by_reference(arg, rule) else f"&{local_name}"
+
+        else:  # "out" — nothing to convert; the function fills this in
+            local_type = rule.cpp_local_type or rule.cpp_param_type
+            decl = f"{local_type} {local_name}{{}};"
+            call_expr = local_name if _pass_by_reference(arg, rule) else f"&{local_name}"
+
+        param = WrapperParam(
+            name=arg.name, rule=rule, direction=direction,
+            cpp_local_decl=decl, call_expr=call_expr,
+        )
+        call_args.append(call_expr)
         (image_params if rule.requires_registry else scalar_params).append(param)
 
+        if rule.requires_registry and direction in ("out", "inout"):
+            image_producers += 1
+
     return_rule = resolve_type_rule(fn.return_type) if fn.return_type not in ("void", "") else None
+    if return_rule is not None and return_rule.cpp_type == "Mat":
+        image_producers += 1
+
+    if image_producers > 1:
+        raise UnsupportedDeclaration(
+            f"{fn.dotted_name}: produces more than one Image (Mat return + Mat "
+            f"out/inout param, or 2+ Mat out/inout params) — needs the multi-image "
+            f"result path, not yet supported (see vector_Mat design work)"
+        )
 
     return WrapperSpec(
         op_id=build_op_id(fn, op_overrides),

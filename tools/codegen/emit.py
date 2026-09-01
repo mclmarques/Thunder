@@ -73,7 +73,11 @@ thunder::WrapperResult op_{op_id}({params}) {{
 
 def _signature_params(spec: WrapperSpec) -> str:
     parts = ["const std::vector<thunder::Image>& images", "thunder::ImageRegistry& reg"]
-    parts += [f"{p.rule.cpp_param_type} {p.name}" for p in spec.scalar_params]
+    parts += [
+        f"{p.rule.cpp_param_type} {p.name}"
+        for p in spec.scalar_params
+        if p.direction != "out"
+    ]
     return ", ".join(parts)
 
 
@@ -83,13 +87,39 @@ def _locals(spec: WrapperSpec) -> str:
 
 
 def _wrap_result(spec: WrapperSpec) -> str:
-    if spec.return_rule is None:
-        return "thunder::WrapperResult{}"
+    if spec.has_output_params:
+        entries = []
+        if spec.output_is_data:
+            entries.append(
+                f'thunder::NamedData{{"result", '
+                f'{spec.return_rule.from_cpp_expr.format(src="result_")}}}'
+            )
+        for p in spec.scalar_output_params:
+            local_name = f"{p.name}_"
+            entries.append(
+                f'thunder::NamedData{{"{p.name}", '
+                f'{p.rule.from_cpp_expr.format(src=local_name)}}}'
+            )
+        outputs_expr = "std::vector<thunder::NamedData>{" + ", ".join(entries) + "}"
+
+        image_expr = "std::nullopt"
+        if spec.primary_image_source == "return":
+            image_expr = f"std::make_optional({spec.return_rule.from_cpp_expr.format(src='result_')})"
+        elif spec.primary_image_source == "param":
+            p = spec.image_output_param
+            image_expr = f"std::make_optional({p.rule.from_cpp_expr.format(src=p.name + '_')})"
+
+        return f"thunder::WrapperResult::fromOutputs({outputs_expr}, {image_expr})"
+
     if spec.output_is_image:
         image_expr = spec.return_rule.from_cpp_expr.format(src="result_")
         return f"thunder::WrapperResult::fromImage({image_expr})"
-    data_expr = spec.return_rule.from_cpp_expr.format(src="result_")
-    return f"thunder::WrapperResult::fromData({data_expr})"
+
+    if spec.output_is_data:
+        data_expr = spec.return_rule.from_cpp_expr.format(src="result_")
+        return f"thunder::WrapperResult::fromData({data_expr})"
+
+    return "thunder::WrapperResult{}"
 
 def _call_stmt(spec: WrapperSpec) -> str:
     if spec.return_rule is None:
@@ -154,6 +184,7 @@ def write_manifest(all_specs: dict[str, list[WrapperSpec]], out_path: Path) -> P
                 "lua_params": [
                     {"name": p.name, "type": p.rule.thunder_lua_type}
                     for p in spec.scalar_params
+                    if p.direction != "out"
                 ],
                 "image_arity": len(spec.image_params),
                 "returns": spec.return_rule.thunder_lua_type if spec.return_rule else None,
