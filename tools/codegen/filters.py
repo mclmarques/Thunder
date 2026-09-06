@@ -50,6 +50,12 @@ NAME_DENYLIST: frozenset[str] = frozenset({
     "cv.getNumThreads",
 })
 
+# Test/introspection helpers OpenCV exposes purely to exercise its own
+# Python-bindings generator (stringify a single arg's type info) — not
+# real image operations. ~10 of these share this prefix.
+NAME_DENYLIST_PREFIXES: tuple[str, ...] = (
+    "cv.utils.dump",
+)
 
 @dataclass
 class FilterResult:
@@ -76,6 +82,9 @@ def _reject_reason(fn: ParsedFunction, known_classes: frozenset[str]) -> str | N
 
     if fn.dotted_name in NAME_DENYLIST:
         return "explicitly denylisted"
+
+    if any(fn.dotted_name.startswith(p) for p in NAME_DENYLIST_PREFIXES):
+        return "binding-generator test/debug helper, not a real op"
 
     if _is_real_instance_method(fn, known_classes) and not WRAPPABLE_CLASS_METHODS:
         return "instance method — needs an object-handle mechanism (see module docstring)"

@@ -38,6 +38,7 @@ class TypeRule:
     requires_registry: bool = False  # true for Mat/Image: needs `ImageRegistry& reg` in scope
     excluded: bool = False
     cpp_local_type: str = ""
+    is_image_vector: bool = False
 
 
 # The core registry. Deliberately small and explicit rather than "clever" —
@@ -94,6 +95,16 @@ TYPE_RULES: dict[str, TypeRule] = {
                              cpp_local_type="std::vector<float>"),
     "vector_double": TypeRule("vector_double", "table", "std::vector<double>", "{src}", "{src}",
                               cpp_local_type="std::vector<double>"),
+    "vector_Mat": TypeRule(
+        cpp_type="vector_Mat",
+        thunder_lua_type="table",
+        cpp_param_type="const std::vector<thunder::Image>&",
+        to_cpp_expr="thunder::toMatVector({src}, reg)",
+        from_cpp_expr="thunder::fromMatVector(std::move({src}), reg)",
+        requires_registry=True,
+        cpp_local_type="std::vector<cv::Mat>",
+        is_image_vector=True,
+    ),
 }
 
 

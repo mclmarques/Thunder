@@ -27,8 +27,14 @@ namespace thunder {
 
         static WrapperResult fromImage(Image image) {
             WrapperResult r;
-            // FIX: Removed std::move since Image is trivially copyable
             r.image_ = image;
+            return r;
+        }
+
+        // NEW — for ops whose output arity is variable (split, etc.)
+        static WrapperResult fromImages(std::vector<Image> images) {
+            WrapperResult r;
+            r.images_ = std::move(images);
             return r;
         }
 
@@ -42,22 +48,23 @@ namespace thunder {
                                           std::optional<Image> image = std::nullopt) {
             WrapperResult r;
             r.outputs_ = std::move(outputs);
-            // FIX: Removed std::move since std::optional<Image> is trivially copyable
             r.image_ = image;
             return r;
         }
 
         [[nodiscard]] bool hasImage() const noexcept { return image_.has_value(); }
+        [[nodiscard]] bool hasImages() const noexcept { return !images_.empty(); }  // NEW
         [[nodiscard]] bool hasData() const noexcept { return data_.has_value(); }
         [[nodiscard]] bool hasOutputs() const noexcept { return !outputs_.empty(); }
 
         [[nodiscard]] const Image& image() const { return *image_; }
+        [[nodiscard]] const std::vector<Image>& images() const { return images_; }  // NEW
         [[nodiscard]] const DataValue& data() const { return *data_; }
         [[nodiscard]] const std::vector<NamedData>& outputs() const { return outputs_; }
 
     private:
-        // FIX: Explicitly default-initializing to suppress the Clang-Tidy warning
         std::optional<Image> image_ = std::nullopt;
+        std::vector<Image> images_ = {};  // NEW
         std::optional<DataValue> data_ = std::nullopt;
         std::vector<NamedData> outputs_ = {};
     };

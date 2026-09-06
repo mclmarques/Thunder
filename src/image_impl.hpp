@@ -30,5 +30,8 @@ namespace thunder {
 
     // Wraps a cv::Mat result back into an Image, optionally reusing an existing handle/slot.
     Image fromMat(cv::Mat mat, ImageRegistry& reg, ImageHandle reuse = ImageHandle{});
+    
+    std::vector<cv::Mat> toMatVector(const std::vector<Image>& imgs, ImageRegistry& reg);
+    std::vector<Image> fromMatVector(std::vector<cv::Mat> mats, ImageRegistry& reg);
 
 }  // namespace thunder

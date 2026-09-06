@@ -87,6 +87,15 @@ def _locals(spec: WrapperSpec) -> str:
 
 
 def _wrap_result(spec: WrapperSpec) -> str:
+    if spec.has_output_params and spec.image_output_is_vector \
+            and not spec.scalar_output_params and not spec.output_is_data:
+        p = spec.image_output_param
+        images_expr = p.rule.from_cpp_expr.format(src=p.name + "_")
+        return f"thunder::WrapperResult::fromImages({images_expr})"
+
+    if spec.output_is_image_vector:  # direct vector<Mat> return, no out params
+        images_expr = spec.return_rule.from_cpp_expr.format(src="result_")
+        return f"thunder::WrapperResult::fromImages({images_expr})"
     if spec.has_output_params:
         entries = []
         if spec.output_is_data:
@@ -187,6 +196,7 @@ def write_manifest(all_specs: dict[str, list[WrapperSpec]], out_path: Path) -> P
                     if p.direction != "out"
                 ],
                 "image_arity": len(spec.image_params),
+                "variadic_images": any(p.rule.is_image_vector for p in spec.image_params),
                 "returns": spec.return_rule.thunder_lua_type if spec.return_rule else None,
                 "guard_macro": spec.guard_macro,
             })

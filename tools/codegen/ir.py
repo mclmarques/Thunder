@@ -20,12 +20,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Literal, Optional
 
 from schema import ParsedArg, ParsedFunction
 from type_map import TypeRule, resolve_type_rule
-
-from typing import Literal, Optional
 
 Direction = Literal["in", "out", "inout"]
 
@@ -37,6 +35,7 @@ class WrapperParam:
     direction: Direction = "in"
     cpp_local_decl: str = ""
     call_expr: str = ""
+
 
 _NON_ALNUM = re.compile(r"[^A-Za-z0-9]+")
 
@@ -57,6 +56,7 @@ def build_op_id(fn: ParsedFunction, overrides: dict[str, str] | None = None) -> 
     s = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", s)
     return s.upper()
 
+
 def _pass_by_reference(arg: ParsedArg, rule: TypeRule) -> bool:
     """Decides call-site syntax for an out/inout param:
     True  -> pass the local by name:  foo_        (binds to a C++ reference,
@@ -64,6 +64,7 @@ def _pass_by_reference(arg: ParsedArg, rule: TypeRule) -> bool:
     False -> pass the local's address: &foo_       (a genuine C pointer param)
     """
     return rule.requires_registry or arg.is_reference
+
 
 @dataclass
 class WrapperSpec:
@@ -112,6 +113,17 @@ class WrapperSpec:
             return "param"
         return None
 
+    @property
+    def image_output_is_vector(self) -> bool:
+        p = self.image_output_param
+        return p is not None and p.rule.is_image_vector
+
+    @property
+    def output_is_image_vector(self) -> bool:
+        """Direct `vector<Mat>` return (no out param) — distinct from
+        output_is_image, the single-Mat-return case."""
+        return self.return_rule is not None and self.return_rule.is_image_vector
+
 
 class UnsupportedDeclaration(Exception):
     """Raised for a decl that passed filters.py but still can't build an IR node.
@@ -120,6 +132,7 @@ class UnsupportedDeclaration(Exception):
     a hard error rather than a silent skip, since it means the two stages
     disagree about what's wrappable.
     """
+
 
 def _direction_of(arg: ParsedArg) -> Direction:
     if arg.is_input_output:
@@ -156,8 +169,13 @@ def build_wrapper_spec(
 
         if direction == "in":
             if rule.requires_registry:
-                src = f"images[{image_idx}]"
-                image_idx += 1
+                if rule.is_image_vector:
+                    # Whole flat `images` array *is* the vector — valid only when
+                    # it's the sole image-bearing input (checked below).
+                    src = "images"
+                else:
+                    src = f"images[{image_idx}]"
+                    image_idx += 1
             else:
                 src = arg.name
             decl = f"auto {local_name} = {rule.to_cpp_expr.format(src=src)};"
@@ -169,6 +187,15 @@ def build_wrapper_spec(
             # .output_params). Mutated in place, so it needs a named,
             # writable local rather than `auto` bound to a temporary.
             if rule.requires_registry:
+                if rule.is_image_vector:
+                    # No defined Thunder semantics yet for "mutate images[]
+                    # in place as a vector<Mat> and report it back" — every
+                    # real vector_Mat case in core/imgproc is one-directional
+                    # (in for merge, out for split). Reject explicitly.
+                    raise UnsupportedDeclaration(
+                        f"{fn.dotted_name}: inout vector_Mat has no defined "
+                        f"Thunder semantics yet — not supported"
+                    )
                 src = f"images[{image_idx}]"
                 image_idx += 1
                 decl = f"cv::Mat {local_name} = {rule.to_cpp_expr.format(src=src)};"
@@ -176,7 +203,8 @@ def build_wrapper_spec(
                 decl = f"{rule.cpp_local_type} {local_name} = {rule.to_cpp_expr.format(src=arg.name)};"
             call_expr = local_name if _pass_by_reference(arg, rule) else f"&{local_name}"
 
-        else:  # "out" — nothing to convert; the function fills this in
+        else:
+            # "out" — nothing to convert; the function fills this in
             local_type = rule.cpp_local_type or rule.cpp_param_type
             decl = f"{local_type} {local_name}{{}};"
             call_expr = local_name if _pass_by_reference(arg, rule) else f"&{local_name}"
@@ -188,11 +216,35 @@ def build_wrapper_spec(
         call_args.append(call_expr)
         (image_params if rule.requires_registry else scalar_params).append(param)
 
+        # Per-arg producer count — an out/inout Mat OR vector_Mat arg both
+        # count as "this function hands back image data via a param".
         if rule.requires_registry and direction in ("out", "inout"):
             image_producers += 1
 
+    # vector_Mat support: "whole images[] array = the vector" is only
+    # unambiguous when the vector is the sole image-bearing *input* — see
+    # vector_Mat design notes.
+    vector_inputs = [p for p in image_params
+                     if p.direction in ("in", "inout") and p.rule.is_image_vector]
+    scalar_inputs = [p for p in image_params
+                     if p.direction in ("in", "inout") and not p.rule.is_image_vector]
+
+    if vector_inputs and scalar_inputs:
+        raise UnsupportedDeclaration(
+            f"{fn.dotted_name}: mixes a vector_Mat input with a scalar Mat "
+            f"input — ambiguous split point between the flat `images` array "
+            f"and the vector; not yet supported"
+        )
+    if len(vector_inputs) > 1:
+        raise UnsupportedDeclaration(
+            f"{fn.dotted_name}: more than one vector_Mat input — no defined "
+            f"way to split `images` between them"
+        )
+
+    # return_rule only exists from this point on — this check has to live
+    # here, after the loop, not inside it.
     return_rule = resolve_type_rule(fn.return_type) if fn.return_type not in ("void", "") else None
-    if return_rule is not None and return_rule.cpp_type == "Mat":
+    if return_rule is not None and return_rule.requires_registry:
         image_producers += 1
 
     if image_producers > 1:
