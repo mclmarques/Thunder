@@ -10,9 +10,7 @@ Two things are deliberately kept separate from schema.py:
    preprocessor, so #ifdef-guarded UMat/cuda overloads show up in its
    output even though WITH_CUDA=OFF. We filter on the parsed type string.
 """
-
 from __future__ import annotations
-
 from dataclasses import dataclass
 from typing import Optional
 

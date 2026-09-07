@@ -1,7 +1,7 @@
 """
 schema.py — typed representations of what hdr_parser.py hands back.
 
-hdr_parser.py (pinned copy from your OpenCV 4.4.0 tree) emits raw Python
+hdr_parser.py (from OpenCV 4.4.0) emits raw Python
 lists, not objects. Per its own docstring:
 
     decl = [funcname, return_value_type, modifiers, args,
@@ -26,7 +26,7 @@ from typing import Any, Optional
 
 
 # ---------------------------------------------------------------------------
-# Arg-level modifiers (confirmed against hdr_parser.py 4.4.0, parse_arg()):
+# Arg-level modifiers (based on hdr_parser.py 4.4.0, parse_arg()):
 #   /O    -> CV_OUT              output argument
 #   /IO   -> CV_IN_OUT           input+output argument
 #   /C    -> "const" in the type text
@@ -97,7 +97,7 @@ class ParsedFunction:
     modifiers: tuple[str, ...] = ()
     original_return_type: Optional[str] = None
     module: str = ""  # filled in by the caller (core/imgproc/features2d/...), not by hdr_parser
-    header: str = ""  # NEW — the exact header this decl came from
+    header: str = ""  # the exact header this decl came from
     docstring: Optional[str] = None
 
     # --- derived, convenience only -----------------------------------
@@ -154,7 +154,7 @@ class ParsedFunction:
 class ModuleDecls:
     """Everything parsed from one module's header set, ready to persist to JSON."""
 
-    module: str  # "core" | "imgproc" | "features2d" | "objdetect" | "photo" | "img_hash"
+    module: str  # "core" | "imgproc" | ...
     opencv_tag: str  # exact git tag/commit the headers + hdr_parser.py came from, e.g. "4.4.0"
     hdr_parser_sha256: str  # hash of the copied hdr_parser.py itself
     headers: tuple[str, ...]  # exact file list handed to the parser, for reproducibility

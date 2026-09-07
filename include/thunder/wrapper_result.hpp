@@ -21,6 +21,9 @@ namespace thunder {
         DataValue value;
     };
 
+    /**
+     * Class that standardizes the returns types for Vortex
+     */
     class WrapperResult {
     public:
         WrapperResult() = default;  // void op, no output params

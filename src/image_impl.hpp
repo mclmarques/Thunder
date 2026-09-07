@@ -1,12 +1,24 @@
 #pragma once
-
-#include <cstdint>
+#include <array>
+#include <atomic>
+#include <memory>
+#include <mutex>
 #include <vector>
-
 #include "opencv2/core/mat.hpp"
-#include "thunder/image.hpp"  // ImageHandle, Image, Roi
+#include "thunder/image.hpp"
 
 namespace thunder {
+
+    struct Slot {
+        cv::Mat mat;
+        std::atomic<uint32_t> generation{0};
+        std::atomic<bool> alive{false};
+        std::mutex matMutex;   // protects `mat` only
+    };
+
+    struct Page {
+        std::array<Slot, 256> slots;
+    };
 
     class ImageRegistry {
     public:
@@ -15,23 +27,16 @@ namespace thunder {
         void release(const ImageHandle& h);
 
     private:
-        struct Slot {
-            cv::Mat mat;
-            uint32_t generation = 0;
-            bool alive = false;
-        };
-
-        std::vector<Slot> slots_;
+        [[nodiscard]] Slot& slotAt(uint32_t slot) const;
+        std::vector<std::unique_ptr<Page>> pages_;
         std::vector<uint32_t> freeList_;
+        size_t slotCount_ = 0;
+        std::mutex structuralMutex_;   // protects freeList_, slotCount_, pages_.push_back
     };
 
-    // Views/wraps the Mat backing an Image (throws on stale/invalid handle).
     cv::Mat toMat(const Image& img, ImageRegistry& reg);
-
-    // Wraps a cv::Mat result back into an Image, optionally reusing an existing handle/slot.
     Image fromMat(cv::Mat mat, ImageRegistry& reg, ImageHandle reuse = ImageHandle{});
-    
     std::vector<cv::Mat> toMatVector(const std::vector<Image>& imgs, ImageRegistry& reg);
-    std::vector<Image> fromMatVector(std::vector<cv::Mat> mats, ImageRegistry& reg);
+    std::vector<Image> fromMatVector(const std::vector<cv::Mat>& mats, ImageRegistry& reg);
 
-}  // namespace thunder
+}
