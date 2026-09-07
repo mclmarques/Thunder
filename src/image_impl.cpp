@@ -8,13 +8,17 @@
 namespace thunder {
 
     Slot& ImageRegistry::slotAt(uint32_t slot) const {
+        std::lock_guard<std::mutex> lock(structuralMutex_);
         const size_t pageIndex = slot / 256;
         const size_t offset = slot % 256;
+        // By the time any caller has a slotIndex to look up, the page that
+        // covers it was already appended to pages_ under this same lock, in
+        // create() — this call just needs to read pages_ safely, not grow it.
         return pages_[pageIndex]->slots[offset];
     }
 
     ImageHandle ImageRegistry::create(cv::Mat mat) {
-        uint32_t slotIndex = 0;
+        uint32_t slotIndex;
         {
             std::lock_guard<std::mutex> lock(structuralMutex_);
             if (!freeList_.empty()) {
@@ -28,8 +32,10 @@ namespace thunder {
                 }
             }
         }
-
+        // Lock released above; slotAt() takes it again briefly for the
+        // lookup — sequential, not nested, so no deadlock risk.
         Slot& slot = slotAt(slotIndex);
+
         {
             std::lock_guard<std::mutex> lock(slot.matMutex);
             slot.mat = std::move(mat);
@@ -57,8 +63,25 @@ namespace thunder {
             slot.generation.load(std::memory_order_relaxed) != h.generation) {
             throw std::runtime_error("stale ImageHandle: slot was released and possibly reused");
         }
-
         return slot.mat;
+    }
+
+    void ImageRegistry::overwrite(const ImageHandle& h, cv::Mat mat) {
+        {
+            std::lock_guard<std::mutex> lock(structuralMutex_);
+            if (h.slot >= slotCount_) {
+                throw std::out_of_range("ImageHandle refers to a slot that was never allocated");
+            }
+        }
+
+        Slot& slot = slotAt(h.slot);
+        if (!slot.alive.load(std::memory_order_acquire) ||
+            slot.generation.load(std::memory_order_relaxed) != h.generation) {
+            throw std::runtime_error("stale ImageHandle: slot was released and possibly reused");
+        }
+
+        std::lock_guard<std::mutex> lock(slot.matMutex);
+        slot.mat = std::move(mat);
     }
 
     void ImageRegistry::release(const ImageHandle& h) {
@@ -70,7 +93,7 @@ namespace thunder {
         }
 
         Slot& slot = slotAt(h.slot);
-        if (!slot.alive.load(std::memory_order_relaxed) ||
+        if (!slot.alive.load(std::memory_order_acquire) ||
             slot.generation.load(std::memory_order_relaxed) != h.generation) {
             return;
         }
@@ -106,7 +129,7 @@ namespace thunder {
 
         ImageHandle handle;
         if (reuse.valid()) {
-            reg.resolve(reuse) = std::move(mat);
+            reg.overwrite(reuse, std::move(mat));
             handle = reuse;
         } else {
             handle = reg.create(std::move(mat));
@@ -132,4 +155,4 @@ namespace thunder {
         return images;
     }
 
-} // namespace thunder
+}  // namespace thunder

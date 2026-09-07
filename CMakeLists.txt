@@ -22,6 +22,8 @@ find_package(OpenCV REQUIRED COMPONENTS
 # Optional component.
 find_package(OpenCV QUIET COMPONENTS img_hash)
 
+find_package(Threads REQUIRED)
+
 list(FIND OpenCV_LIBS "opencv_img_hash" _img_hash_idx)
 if(_img_hash_idx GREATER -1)
     set(THUNDER_HAS_IMG_HASH 1)
@@ -71,6 +73,7 @@ target_include_directories(Thunder
 target_link_libraries(Thunder
         PRIVATE
         ${OpenCV_LIBS}
+        Threads::Threads
 )
 
 target_compile_definitions(Thunder

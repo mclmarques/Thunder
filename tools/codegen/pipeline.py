@@ -37,7 +37,8 @@ from typing import Optional
 
 from emit import write_manifest, write_module
 from filters import filter_module
-from ir import UnsupportedDeclaration, build_wrapper_spec
+from ir import UnsupportedDeclaration, build_wrapper_spec, function_signature
+from op_overrides import OP_OVERRIDES
 from schema import ModuleDecls, ParsedFunction
 
 THIS_DIR = Path(__file__).resolve().parent
@@ -149,12 +150,18 @@ def parse_module(hdr_parser_module, headers: list[Path], module: str) -> list[Pa
     return functions
 
 def _dedupe_op_ids(specs: list) -> list[tuple]:
-    """Two distinct OpenCV overloads can render to an identical generated
-    signature — image params are erased into the shared `images` vector,
-    so only scalar params show up in the emitted C++ signature/name. When
-    that happens, auto-suffix so both still compile; logged for review,
-    since '_2' isn't a great permanent name — a real op_overrides entry
-    is better once you've looked at what collided."""
+    """Two distinct OpenCV overloads can render to an identical op_id —
+    build_op_id() only looks at fn.short_name, so any two overloads of the
+    same function collide unless op_overrides disambiguates them first (see
+    ir.function_signature).
+
+    This still auto-suffixes so the run produces *something* compiling
+    end-to-end (useful while you're iterating), but every entry here is now
+    treated as unfinished work by run_module(), not a resolved outcome —
+    see the hard-fail below. The note for each collision includes a
+    ready-to-paste op_overrides entry, keyed by (dotted_name, signature), so
+    resolving it is copy/edit/rename rather than a trip back into the
+    parsed JSON to reconstruct the overload's arg list by hand."""
     seen: dict[str, int] = {}
     renamed = []
     for spec in specs:
@@ -163,8 +170,11 @@ def _dedupe_op_ids(specs: list) -> list[tuple]:
         if count > 1:
             original = spec.op_id
             spec.op_id = f"{original}_{count}"
+            sig = function_signature(spec.source)
+            snippet = f'    ("{spec.source.dotted_name}", {sig!r}): "REPLACE_ME",'
             renamed.append((spec, f"{spec.source.dotted_name}: {original} -> {spec.op_id} "
-                                  f"(scalar-signature collided with an earlier overload)"))
+                                  f"(collided with an earlier overload of the same name)\n"
+                                  f"{snippet}"))
     return renamed
 
 def run_module(
@@ -175,7 +185,8 @@ def run_module(
         header_root: Path,
         opencv_tag: str,
         guard_macro: str | None,
-        op_overrides: dict[str, str],
+        op_overrides: dict,
+        allow_unresolved_collisions: bool = False,
 ) -> None:
     print(f"== {module} ==")
 
@@ -196,7 +207,7 @@ def run_module(
 
     filtered = filter_module(decls.functions, decls.known_class_dotted_names())
     print(f"  filtered: {len(filtered.accepted)} kept, {len(filtered.rejected)} rejected")
-    
+
     specs = []
     build_errors = []
     for fn in filtered.accepted:
@@ -219,10 +230,21 @@ def run_module(
 
     collisions = _dedupe_op_ids(specs)
     if collisions:
-        print(f"  !! {len(collisions)} op_id collision(s) auto-renamed (see {module}.collisions.txt)")
-        (PARSED_DIR / f"{module}.collisions.txt").write_text(
-            "\n".join(note for _, note in collisions)
-        )
+        report_path = PARSED_DIR / f"{module}.collisions.txt"
+        report_path.write_text("\n\n".join(note for _, note in collisions))
+        print(f"  !! {len(collisions)} op_id collision(s) — see {report_path}")
+
+        if not allow_unresolved_collisions:
+            sys.exit(
+                f"\n{module}: {len(collisions)} op_id collision(s) remain unresolved after "
+                f"applying op_overrides (see {report_path}).\n"
+                f"Each is currently emitting as a numeric-suffixed name (e.g. op_{collisions[0][0].op_id}) "
+                f"— meaningless to a Lua plugin author and a public-SDK name you'd be stuck "
+                f"supporting if it ships. Copy the suggested entries from the report into "
+                f"op_overrides.py, give them real names, and re-run.\n"
+                f"To emit anyway with numeric suffixes (e.g. for a quick local compile check), "
+                f"pass --allow-unresolved-collisions."
+            )
 
     hpp, cpp = write_module(specs, module, opencv_tag, GENERATED_DIR)
     print(f"  emitted:  {hpp.name}, {cpp.name}  ({len(specs)} ops)")
@@ -245,6 +267,11 @@ def main() -> None:
                     help="directory containing opencv2/ (e.g. vendor/opencv/include)")
     ap.add_argument("--guard", default=None,
                     help="wrap this run's output in #ifdef <macro> (for optional components)")
+    ap.add_argument("--allow-unresolved-collisions", action="store_true",
+                    help="emit numeric-suffixed op ids (op_FOO_2) for any collision not yet "
+                         "covered by op_overrides.py, instead of failing the run. For quick "
+                         "local iteration only — never for a build whose manifest/stubs will "
+                         "reach plugin authors.")
     args = ap.parse_args()
 
     hdr_parser_module, hdr_parser_sha256 = _load_hdr_parser()
@@ -258,7 +285,8 @@ def main() -> None:
             header_root=args.header_root,
             opencv_tag=args.opencv_tag,
             guard_macro=args.guard,
-            op_overrides={},  # fill in as you hit real overload collisions
+            op_overrides=OP_OVERRIDES,
+            allow_unresolved_collisions=args.allow_unresolved_collisions,
         )
 
     manifest_path = write_manifest(all_specs, MANIFEST_PATH)

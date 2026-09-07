@@ -39,8 +39,37 @@ class WrapperParam:
 
 _NON_ALNUM = re.compile(r"[^A-Za-z0-9]+")
 
+# The stable identity of *one overload*: positional (cpp_type, modifiers)
+# pairs. Deliberately NOT arg names (hdr_parser doesn't guarantee those are
+# meaningful or distinct across overloads) and NOT the emitted C++ wrapper
+# signature either (that's erased of Mat/vector_Mat shape by the time
+# WrapperSpec exists — see emit.py's "image params are erased into the
+# shared `images` vector" note). Has to be computed straight from the raw
+# ParsedFunction, before any of that erasure happens.
+FunctionSignature = tuple[tuple[str, tuple[str, ...]], ...]
 
-def build_op_id(fn: ParsedFunction, overrides: dict[str, str] | None = None) -> str:
+# A plain dotted_name ("cv.foo") key renames *every* overload of foo
+# identically — only meaningful when foo has exactly one overload. A
+# (dotted_name, signature) tuple key targets exactly one overload — required
+# whenever two overloads of the same name need two different op ids, which
+# is every real case _dedupe_op_ids finds. Both forms may appear in the same
+# overrides dict; the signature-keyed form is checked first.
+OpOverrideKey = str | tuple[str, FunctionSignature]
+
+
+def function_signature(fn: ParsedFunction) -> FunctionSignature:
+    """Positional (cpp_type, modifiers) tuple identifying one overload.
+
+    Two overloads of the same OpenCV function always differ in this tuple —
+    it's the only thing hdr_parser itself uses to tell them apart. Order
+    matters (positional, matching call-site order); modifiers are included
+    so two overloads with the same type list but different in/out direction
+    on some arg still get distinct keys instead of colliding again.
+    """
+    return tuple((a.cpp_type, tuple(a.modifiers)) for a in fn.args)
+
+
+def build_op_id(fn: ParsedFunction, overrides: dict[OpOverrideKey, str] | None = None) -> str:
     """Stable UPPER_SNAKE name for the Operation registry enum.
 
     CV_WRAP_AS is already baked into `fn.short_name` by hdr_parser, so the
@@ -48,9 +77,19 @@ def build_op_id(fn: ParsedFunction, overrides: dict[str, str] | None = None) -> 
     (two overloads of the same OpenCV name that need distinct engine ops)
     or for a friendlier public name than the raw OpenCV one — keep it as an
     explicit, reviewable dict rather than inferring a scheme.
+
+    Overload-safe lookup: a (dotted_name, signature) key is checked before a
+    plain dotted_name key. dotted_name alone can't distinguish two overloads
+    of the same function — see function_signature() — so keying only by
+    dotted_name for an overloaded name just renames the collision instead of
+    resolving it (both overloads would still map to the same new name).
     """
-    if overrides and fn.dotted_name in overrides:
-        return overrides[fn.dotted_name]
+    if overrides:
+        sig_key = (fn.dotted_name, function_signature(fn))
+        if sig_key in overrides:
+            return overrides[sig_key]
+        if fn.dotted_name in overrides:
+            return overrides[fn.dotted_name]
     # camelCase / PascalCase -> UPPER_SNAKE
     s = _NON_ALNUM.sub("_", fn.short_name)
     s = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", s)
