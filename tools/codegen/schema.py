@@ -203,6 +203,7 @@ class ModuleDecls:
                 modifiers=tuple(f["modifiers"]),
                 original_return_type=f.get("original_return_type"),
                 module=f["module"],
+                header=f.get("header", ""),
                 docstring=f.get("docstring"),
             )
             for f in raw["functions"]

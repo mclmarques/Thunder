@@ -3,6 +3,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <vector>
 #include "opencv2/core/mat.hpp"
 #include "thunder/image.hpp"
@@ -13,7 +14,14 @@ namespace thunder {
         cv::Mat mat;
         std::atomic<uint32_t> generation{0};
         std::atomic<bool> alive{false};
-        std::mutex matMutex;   // protects `mat` only
+        // Reader/writer lock over `mat` only. Many readers can copy the Mat
+        // *header* concurrently (cheap — no pixel data copy); a write takes
+        // the exclusive lock just long enough to swap the header in.
+        // Does NOT protect against a reader still processing a Mat that
+        // shares a pixel buffer with one a writer later mutates in place —
+        // that's Image Protection mode's job (deferred; see architecture
+        // doc), out of scope for this registry.
+        mutable std::shared_mutex matMutex;
     };
 
     struct Page {
@@ -23,17 +31,17 @@ namespace thunder {
     class ImageRegistry {
     public:
         ImageHandle create(cv::Mat mat);
-        cv::Mat& resolve(const ImageHandle& h);
-        void overwrite(const ImageHandle& h, cv::Mat mat);
+
+        // Returns a snapshot of the Mat header — safe to use without
+        // holding any lock afterward (see matMutex's comment for what
+        // "safe" does and doesn't cover). Cheap: cv::Mat's copy just bumps
+        // a refcount, it never copies pixel data.
+        cv::Mat resolve(const ImageHandle& h) const;
+
+        void overwrite(const ImageHandle& h, cv::Mat mat) const;
         void release(const ImageHandle& h);
 
     private:
-        // Self-contained and thread-safe: takes structuralMutex_ internally
-        // just long enough to look up the Page pointer, then returns a
-        // reference straight into that Page. The returned Slot& stays valid
-        // forever after this call returns and the lock is released — Pages
-        // are only ever appended to `pages_`, never moved or freed — so
-        // callers don't need to hold any lock themselves to use it safely.
         [[nodiscard]] Slot& slotAt(uint32_t slot) const;
 
         std::vector<std::unique_ptr<Page>> pages_;
@@ -42,9 +50,9 @@ namespace thunder {
         mutable std::mutex structuralMutex_;   // protects freeList_, slotCount_, pages_
     };
 
-    cv::Mat toMat(const Image& img, ImageRegistry& reg);
+    cv::Mat toMat(const Image& img, const ImageRegistry& reg);
     Image fromMat(cv::Mat mat, ImageRegistry& reg, ImageHandle reuse = ImageHandle{});
-    std::vector<cv::Mat> toMatVector(const std::vector<Image>& imgs, ImageRegistry& reg);
+    std::vector<cv::Mat> toMatVector(const std::vector<Image>& imgs, const ImageRegistry& reg);
     std::vector<Image> fromMatVector(const std::vector<cv::Mat>& mats, ImageRegistry& reg);
 
 }  // namespace thunder
