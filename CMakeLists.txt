@@ -52,6 +52,8 @@ file(GLOB THUNDER_PUBLIC_HEADERS CONFIGURE_DEPENDS "include/thunder/*.hpp")
 add_library(Thunder SHARED
         src/image_impl.hpp
         src/image_impl.cpp
+        src/governor.cpp
+        src/op_registry_core.cpp
         ${THUNDER_PUBLIC_HEADERS}
         ${GENERATED_SOURCES}
 )
