@@ -118,7 +118,7 @@ ResultHandle Governor::runScript(PluginHandle handle) {
         activeConfig_ = pendingConfig_;
     }
 
-    masterPulse();
+    recordScriptHeartbeat();
     scriptRunning_.store(true, std::memory_order_relaxed);
     transitionTo(EngineState::Running);
 
@@ -178,8 +178,8 @@ void Governor::transitionTo(EngineState next) noexcept {
     state_.store(next, std::memory_order_release);
 }
 
-void Governor::raise(FailureClass klass, int code, const std::string& message) {
-    LastError err{klass, code, message, std::chrono::system_clock::now()};
+void Governor::raise(FailureClass type, int code, const std::string& message) {
+    LastError err{type, code, message, std::chrono::system_clock::now()};
     {
         std::lock_guard<std::mutex> lock(errorMutex_);
         lastError_ = err;
@@ -201,7 +201,7 @@ void Governor::raise(FailureClass klass, int code, const std::string& message) {
     // NOTE: an ordinary per-item failure (bad image, bad params) is NOT
     // routed through here at all — see runOneTask(). Only genuine
     // engine-level constraint hits belong in this channel.
-    switch (klass) {
+    switch (type) {
         case FailureClass::A: transitionTo(EngineState::Crashed); break;
         case FailureClass::B: transitionTo(EngineState::Ready); break;
         case FailureClass::C: transitionTo(EngineState::Degraded); break;
@@ -244,7 +244,7 @@ std::optional<double> Governor::averageProcessingSpeedMs() const {
 // Master-thread liveness
 // ---------------------------------------------------------------------------
 
-void Governor::masterPulse() noexcept {
+void Governor::recordScriptHeartbeat() noexcept {
     using namespace std::chrono;
     lastMasterPulseMs_.store(
         duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count(),
