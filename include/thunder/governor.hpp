@@ -45,6 +45,13 @@ struct EngineConfig {
     std::optional<uint32_t> taskTimeoutMs;
     bool enableDetailedLogging = false;
     bool metricsEnabled = false;
+
+    // nullopt => hardware_concurrency() (the normal case). An explicit
+    // value lets Vortex reserve headroom (e.g. leave a core free for UI)
+    // without touching the THREAD_LIMIT precondition check, which still
+    // runs against the real hardware count regardless of this override —
+    // see initialize().
+    std::optional<int32_t> threadPoolSize;
 };
 
 
@@ -67,9 +74,19 @@ struct ScriptResult {
 class Governor {
 public:
     struct BatchJob;  // fwd; full definition lives in governor.cpp
-    struct QueueItem {
+
+    // One contiguous slice of a job's task list, handed to a single worker
+    // thread. Jobs run strictly sequentially (never two jobs' images
+    // interleaved) — see the class-level scheduling note below — so at any
+    // moment every ChunkAssignment in the queue belongs to the same
+    // `job`. What varies is how many chunks exist and how big each one is,
+    // which is decided once per job in dispatchChunksLocked(): the task
+    // list is split into as many equal-sized (±1) pieces as there are
+    // worker threads, e.g. 12 images over 6 threads -> six chunks of 2.
+    struct ChunkAssignment {
         std::shared_ptr<BatchJob> job;
-        size_t index = 0;
+        size_t start = 0;  // inclusive
+        size_t end = 0;    // exclusive
     };
 
 
@@ -124,11 +141,21 @@ public:
     void releaseThreadSlot() noexcept;
 
 
+    // Jobs run one at a time, start to finish — no interleaving of images
+    // from different submitBatch() calls, even though the current job
+    // itself is split across all available worker threads (see
+    // ChunkAssignment above). A job submitted while another is running is
+    // queued FIFO and started only once the current one fully completes.
+    //
+    // The queue is currently unbounded — no admission-control rejection.
+    // maxQueueDepth()/setMaxQueueDepth() exist as a forward-looking knob
+    // for when that's needed, but submitBatch() does not consult it yet.
     ResultHandle submitBatch(std::vector<ImageTask> perImageTasks);
 
     [[nodiscard]] bool isReady(ResultHandle handle) const;
     ScriptResult wait(ResultHandle handle);
 
+    // Not enforced yet — see the submitBatch() note above.
     [[nodiscard]] size_t maxQueueDepth() const noexcept { return maxQueueDepth_; }
     void setMaxQueueDepth(size_t depth) noexcept { maxQueueDepth_ = depth; }
 
@@ -142,6 +169,23 @@ private:
     void workerLoop();
     void runOneTask(const std::shared_ptr<BatchJob>& job, size_t index);
     void recordOutcome(BatchJob& job, size_t index, bool ok);
+
+    // Splits `job`'s task list into as many equal-sized (±1) contiguous
+    // chunks as there are worker threads (fewer if the job has fewer tasks
+    // than threads) and pushes one ChunkAssignment per chunk onto queue_.
+    // Caller must hold queueMutex_ — this only touches queue_, it doesn't
+    // lock anything itself, so it can be called from both submitBatch()
+    // (job starts immediately, engine was idle) and advanceToNextJob()
+    // (job starts because the previous one just finished).
+    void dispatchChunksLocked(const std::shared_ptr<BatchJob>& job);
+
+    // Called exactly once per job, from recordOutcome() at the moment that
+    // job's last outstanding item completes. Clears currentJob_ and, if
+    // pendingJobs_ isn't empty, pops and starts the next one. This is the
+    // "sequential" part of the scheduler: nothing else ever sets
+    // currentJob_.
+    void advanceToNextJob();
+
     void transitionTo(EngineState next) noexcept;
     void raise(FailureClass type, int code, const std::string& message);
     [[nodiscard]] uint32_t resolveTaskTimeoutMs() const;
@@ -166,7 +210,10 @@ private:
     // See setPluginTaskTimeoutOverride(). -1 == unset.
     std::atomic<int64_t> pluginTaskTimeoutOverrideMs_{-1};
 
-    // Thread accounting, shared by pool growth and engine.launch().
+    // Thread accounting for the timeout-preemption helper threads spawned
+    // in runOneTask() (not the worker pool itself, which is a fixed size
+    // decided once in initialize() and never grows) and for
+    // engine.launch().
     std::atomic<int32_t> threadLimit_{0};
     std::atomic<int32_t> threadsInUse_{0};
 
@@ -177,13 +224,17 @@ private:
 
     std::atomic<size_t> resolvedMemoryLimitBytes_{0};
 
-    // Bounded FIFO for batch jobs — one entry per (job, image-index) pair,
-    // not one entry per job, so worker threads can pull individual images
-    // from different in-flight batches rather than serializing whole jobs.
-    std::deque<QueueItem> queue_;
+    // Sequential job scheduling: at most one of these is non-null at a
+    // time. currentJob_ is the job whose chunks are presently sitting in
+    // (or being drained from) `queue_`; pendingJobs_ holds whatever was
+    // submitted while it was busy, FIFO, unbounded (see submitBatch()).
+    std::shared_ptr<BatchJob> currentJob_;
+    std::deque<std::shared_ptr<BatchJob>> pendingJobs_;
+
+    std::deque<ChunkAssignment> queue_;
     mutable std::mutex queueMutex_;
     std::condition_variable queueCv_;
-    size_t maxQueueDepth_ = 256;
+    size_t maxQueueDepth_ = 256;  // not enforced yet — see submitBatch()
 
     std::vector<std::thread> pool_;
     std::thread watchdog_;

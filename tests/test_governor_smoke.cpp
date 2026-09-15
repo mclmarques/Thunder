@@ -79,7 +79,7 @@ int main() {
     assert(errorFired.load(std::memory_order_acquire));
     {
         std::lock_guard<std::mutex> lock(seenMtx);
-        assert(seen.klass == FailureClass::D);
+        assert(seen.type == FailureClass::D);
     }
     printf("with detailed logging on: item failure surfaced as D-class (state=%d, unaffected)\n",
            static_cast<int>(gov.state()));
@@ -108,7 +108,7 @@ int main() {
 
     // --- Master-thread hang detection (B-class self-heal) --------------------
     errorFired.store(false, std::memory_order_release);
-    gov.masterPulse();
+    gov.recordScriptHeartbeat();
     // Simulate runScript() marking a script as running, without going
     // through the (currently stubbed) full runScript() path.
     // We reach in via the public surface only: there's no setter for

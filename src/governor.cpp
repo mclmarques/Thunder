@@ -4,16 +4,11 @@
 #include <future>
 #include <stdexcept>
 
-// Deliberately NOT including image_impl.hpp: Governor never dereferences
-// registry_ directly in this file (it just holds the reference for future
-// use once dispatch/batch grow an OP_ID layer that needs it), so it stays
-// decoupled from the OpenCV-touching half of the codebase for now.
-
 namespace thunder {
 
 // One unit of scheduled work, tracked from submission through completion.
 // Lives entirely in the .cpp: nothing outside Governor needs its shape,
-// only the shared_ptr<BatchJob> handle threaded through QueueItem/jobs_.
+// only the shared_ptr<BatchJob> handle threaded through ChunkAssignment/jobs_.
 struct Governor::BatchJob {
     std::vector<ImageTask> tasks;
     std::vector<std::optional<WrapperResult>> results;
@@ -62,9 +57,16 @@ void Governor::initialize(EngineConfig cfg) {
     // Hardware-floor precondition check. thunder_architecture.md: "fails
     // outright if unmet" — this throws rather than transitioning into any
     // EngineState, because there's no initialized engine yet to be in one.
+    // Always against the real hardware count, independent of
+    // cfg.threadPoolSize below.
     const int32_t hwThreads = queryHardwareThreadFloor();
     if (hwThreads <= 0) {
         throw std::runtime_error("Governor::initialize(): could not determine a usable thread count");
+    }
+
+    const int32_t poolSize = cfg.threadPoolSize.value_or(hwThreads);
+    if (poolSize <= 0) {
+        throw std::invalid_argument("Governor::initialize(): threadPoolSize override must be positive");
     }
 
     {
@@ -82,8 +84,8 @@ void Governor::initialize(EngineConfig cfg) {
     threadsInUse_.store(0, std::memory_order_relaxed);
     shuttingDown_.store(false, std::memory_order_relaxed);
 
-    pool_.reserve(static_cast<size_t>(hwThreads));
-    for (int32_t i = 0; i < hwThreads; ++i) {
+    pool_.reserve(static_cast<size_t>(poolSize));
+    for (int32_t i = 0; i < poolSize; ++i) {
         pool_.emplace_back(&Governor::workerLoop, this);
     }
     watchdog_ = std::thread(&Governor::watchdogLoop, this);
@@ -287,8 +289,43 @@ uint32_t Governor::resolveTaskTimeoutMs() const {
 }
 
 // ---------------------------------------------------------------------------
-// Scheduling: bounded FIFO + worker pool
+// Scheduling: sequential jobs, each split into equal chunks across threads
 // ---------------------------------------------------------------------------
+
+void Governor::dispatchChunksLocked(const std::shared_ptr<BatchJob>& job) {
+    const size_t n = job->tasks.size();
+    const size_t poolSize = pool_.size();
+    // Never split into more chunks than there are images, and never more
+    // than one chunk per worker thread.
+    const size_t chunkCount = std::max<size_t>(1, std::min(n, poolSize));
+    const size_t base = n / chunkCount;
+    const size_t remainder = n % chunkCount;  // first `remainder` chunks get one extra task
+
+    size_t start = 0;
+    for (size_t c = 0; c < chunkCount; ++c) {
+        const size_t size = base + (c < remainder ? 1 : 0);
+        if (size == 0) break;  // fewer tasks than pool slots — later chunks are empty, stop
+        queue_.push_back(ChunkAssignment{job, start, start + size});
+        start += size;
+    }
+}
+
+void Governor::advanceToNextJob() {
+    std::shared_ptr<BatchJob> next;
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        currentJob_.reset();  // the job that just finished is no longer current
+        if (!pendingJobs_.empty()) {
+            next = pendingJobs_.front();
+            pendingJobs_.pop_front();
+            currentJob_ = next;
+            dispatchChunksLocked(next);
+        }
+    }
+    if (next) queueCv_.notify_all();
+    // If there's nothing pending, worker threads simply find queue_ empty
+    // and go back to waiting — no explicit "idle" state needed.
+}
 
 ResultHandle Governor::submitBatch(std::vector<ImageTask> perImageTasks) {
     if (perImageTasks.empty()) {
@@ -313,15 +350,17 @@ ResultHandle Governor::submitBatch(std::vector<ImageTask> perImageTasks) {
         jobs_[id] = job;
     }
 
+    // Jobs are strictly sequential: if one is already running, this one
+    // just waits its turn in pendingJobs_ (FIFO, currently unbounded — see
+    // the maxQueueDepth_ note in governor.hpp). Only ever one job's chunks
+    // sit in `queue_` at a time.
     {
         std::lock_guard<std::mutex> lock(queueMutex_);
-        if (queue_.size() + job->tasks.size() > maxQueueDepth_) {
-            std::lock_guard<std::mutex> jl(jobsMutex_);
-            jobs_.erase(id);
-            throw std::runtime_error("submitBatch(): FIFO queue depth exceeded (maxQueueDepth)");
-        }
-        for (size_t i = 0; i < job->tasks.size(); ++i) {
-            queue_.push_back(QueueItem{job, i});
+        if (currentJob_) {
+            pendingJobs_.push_back(job);
+        } else {
+            currentJob_ = job;
+            dispatchChunksLocked(job);
         }
     }
     queueCv_.notify_all();
@@ -373,11 +412,18 @@ void Governor::recordOutcome(BatchJob& job, size_t index, bool ok) {
         else job.failed.push_back(static_cast<int>(index));
     }
     if (job.remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        // Last outstanding item for this job, across every chunk — by
+        // definition every worker holding a piece of it has already
+        // finished calling recordOutcome for its own slice (see
+        // dispatchChunksLocked()'s doc comment for why this is safe to act
+        // on immediately rather than waiting for those workers to return
+        // to workerLoop() first).
         {
             std::lock_guard<std::mutex> lock(job.mtx);
             job.done.store(true, std::memory_order_release);
         }
         job.cv.notify_all();
+        advanceToNextJob();
     }
 }
 
@@ -467,7 +513,7 @@ void Governor::runOneTask(const std::shared_ptr<BatchJob>& job, size_t index) {
 
 void Governor::workerLoop() {
     for (;;) {
-        QueueItem item;
+        ChunkAssignment chunk;
         {
             std::unique_lock<std::mutex> lock(queueMutex_);
             queueCv_.wait(lock, [this] {
@@ -476,10 +522,18 @@ void Governor::workerLoop() {
             if (shuttingDown_.load(std::memory_order_acquire) && queue_.empty()) {
                 return;
             }
-            item = std::move(queue_.front());
+            chunk = std::move(queue_.front());
             queue_.pop_front();
         }
-        runOneTask(item.job, item.index);
+        // A chunk is one contiguous slice of the current job — process it
+        // to completion (one runOneTask() per index) before going back to
+        // look for more work, rather than returning to the queue after
+        // every single image. This is the "equal division of labor" part:
+        // dispatchChunksLocked() already decided this worker's share up
+        // front, so there's no per-image queue contention to arbitrate.
+        for (size_t i = chunk.start; i < chunk.end; ++i) {
+            runOneTask(chunk.job, i);
+        }
     }
 }
 
