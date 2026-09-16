@@ -7,8 +7,6 @@
 namespace thunder {
 
 // One unit of scheduled work, tracked from submission through completion.
-// Lives entirely in the .cpp: nothing outside Governor needs its shape,
-// only the shared_ptr<BatchJob> handle threaded through ChunkAssignment/jobs_.
 struct Governor::BatchJob {
     std::vector<ImageTask> tasks;
     std::vector<std::optional<WrapperResult>> results;
@@ -34,7 +32,7 @@ int32_t Governor::queryHardwareThreadFloor() {
 }
 
 size_t Governor::queryAvailableMemoryBytes() {
-    // Linux/Android only — matches the JNI/DirectByteBuffer context this
+    // Linux only — matches the JNI/DirectByteBuffer context this
     // engine already assumes elsewhere (see image handoff in
     // thunder_architecture.md). Falls back rather than throwing so a
     // missing /proc doesn't block initialize() outright; the memory limit

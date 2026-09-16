@@ -46,11 +46,7 @@ struct EngineConfig {
     bool enableDetailedLogging = false;
     bool metricsEnabled = false;
 
-    // nullopt => hardware_concurrency() (the normal case). An explicit
-    // value lets Vortex reserve headroom (e.g. leave a core free for UI)
-    // without touching the THREAD_LIMIT precondition check, which still
-    // runs against the real hardware count regardless of this override —
-    // see initialize().
+
     std::optional<int32_t> threadPoolSize;
 };
 
@@ -73,16 +69,8 @@ struct ScriptResult {
 
 class Governor {
 public:
-    struct BatchJob;  // fwd; full definition lives in governor.cpp
+    struct BatchJob;
 
-    // One contiguous slice of a job's task list, handed to a single worker
-    // thread. Jobs run strictly sequentially (never two jobs' images
-    // interleaved) — see the class-level scheduling note below — so at any
-    // moment every ChunkAssignment in the queue belongs to the same
-    // `job`. What varies is how many chunks exist and how big each one is,
-    // which is decided once per job in dispatchChunksLocked(): the task
-    // list is split into as many equal-sized (±1) pieces as there are
-    // worker threads, e.g. 12 images over 6 threads -> six chunks of 2.
     struct ChunkAssignment {
         std::shared_ptr<BatchJob> job;
         size_t start = 0;  // inclusive
@@ -129,8 +117,7 @@ public:
     [[nodiscard]] size_t memoryLimitBytes() const noexcept { return resolvedMemoryLimitBytes_.load(std::memory_order_relaxed); }
     [[nodiscard]] size_t currentMemoryUsageBytes() const;
 
-    // Returns nullopt when metrics_enabled is false, rather than a stale/zero
-    // value, so callers can't mistake "gated off" for "measured zero".
+    // Returns nullopt when metrics_enabled is false
     [[nodiscard]] std::optional<double> averageProcessingSpeedMs() const;
 
 
@@ -143,19 +130,15 @@ public:
 
     // Jobs run one at a time, start to finish — no interleaving of images
     // from different submitBatch() calls, even though the current job
-    // itself is split across all available worker threads (see
-    // ChunkAssignment above). A job submitted while another is running is
+    // itself is split across all available worker threads. A job submitted while another is running is
     // queued FIFO and started only once the current one fully completes.
     //
-    // The queue is currently unbounded — no admission-control rejection.
-    // maxQueueDepth()/setMaxQueueDepth() exist as a forward-looking knob
-    // for when that's needed, but submitBatch() does not consult it yet.
     ResultHandle submitBatch(std::vector<ImageTask> perImageTasks);
 
     [[nodiscard]] bool isReady(ResultHandle handle) const;
     ScriptResult wait(ResultHandle handle);
 
-    // Not enforced yet — see the submitBatch() note above.
+    // Not enforced yet — to be defined in the future
     [[nodiscard]] size_t maxQueueDepth() const noexcept { return maxQueueDepth_; }
     void setMaxQueueDepth(size_t depth) noexcept { maxQueueDepth_ = depth; }
 
@@ -234,7 +217,7 @@ private:
     std::deque<ChunkAssignment> queue_;
     mutable std::mutex queueMutex_;
     std::condition_variable queueCv_;
-    size_t maxQueueDepth_ = 256;  // not enforced yet — see submitBatch()
+    size_t maxQueueDepth_ = 256;  // not enforced yet
 
     std::vector<std::thread> pool_;
     std::thread watchdog_;
@@ -245,7 +228,7 @@ private:
     uint64_t nextHandleId_{1};
 
     mutable std::mutex pluginsMutex_;
-    std::unordered_map<uint64_t, std::string> plugins_;  // id -> path, until sol3 wiring lands
+    std::unordered_map<uint64_t, std::string> plugins_;  // id -> path, until sol3 wiring is done
 };
 
 }  // namespace thunder
