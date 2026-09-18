@@ -31,12 +31,7 @@ int32_t Governor::queryHardwareThreadFloor() {
     return n > 0 ? static_cast<int32_t>(n) : 4;  // 4 is a conservative guess, not a real floor
 }
 
-size_t Governor::queryAvailableMemoryBytes() {
-    // Linux only — matches the JNI/DirectByteBuffer context this
-    // engine already assumes elsewhere (see image handoff in
-    // thunder_architecture.md). Falls back rather than throwing so a
-    // missing /proc doesn't block initialize() outright; the memory limit
-    // parameter is adjustable at runtime anyway.
+    size_t Governor::queryAvailableMemoryBytes() {
     std::ifstream meminfo("/proc/meminfo");
     if (!meminfo) {
         return size_t{1} << 30;  // 1 GiB fallback
@@ -50,6 +45,7 @@ size_t Governor::queryAvailableMemoryBytes() {
     }
     return size_t{1} << 30;
 }
+
 
 void Governor::initialize(EngineConfig cfg) {
     // Hardware-floor precondition check. thunder_architecture.md: "fails
