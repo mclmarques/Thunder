@@ -1,577 +1,730 @@
 #include "thunder/governor.hpp"
 
+#include <algorithm>
 #include <fstream>
 #include <future>
+#include <istream>
+#include <optional>
+#include <sstream>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+
+#include "thunder/error.hpp"
 
 namespace thunder {
 
-// One unit of scheduled work, tracked from submission through completion.
-struct Governor::BatchJob {
-    std::vector<ImageTask> tasks;
-    std::vector<std::optional<WrapperResult>> results;
-    std::vector<int> succeeded;
-    std::vector<int> failed;
-    std::atomic<size_t> remaining{0};
-    std::atomic<bool> done{false};
-    std::mutex mtx;
-    std::condition_variable cv;
-};
+    namespace {
 
-Governor::Governor(ImageRegistry& registry) : registry_(registry) {}
-
-Governor::~Governor() { shutdown(); }
-
-// ---------------------------------------------------------------------------
-// Lifecycle
-// ---------------------------------------------------------------------------
-
-int32_t Governor::queryHardwareThreadFloor() {
-    const auto n = std::thread::hardware_concurrency();
-    return n > 0 ? static_cast<int32_t>(n) : 4;  // 4 is a conservative guess, not a real floor
-}
-
-    size_t Governor::queryAvailableMemoryBytes() {
-    std::ifstream meminfo("/proc/meminfo");
-    if (!meminfo) {
-        return size_t{1} << 30;  // 1 GiB fallback
-    }
-    std::string key, unit;
-    long long value = 0;
-    while (meminfo >> key >> value >> unit) {
-        if (key == "MemAvailable:") {
-            return static_cast<size_t>(value) * 1024;  // kB -> bytes
+        /**
+         * Scans a "Key: value [unit]" style file (/proc/meminfo, /proc/self/status)
+         * for one key and returns its numeric value.
+         *
+         * Lines are read whole and matched by prefix, so entries without a unit
+         * or with a non-numeric value cannot desynchronize the parse.
+         *
+         * @param in   Stream positioned at the start of the file.
+         * @param key  Key including its trailing colon, e.g. "MemAvailable:".
+         * @return     The value, or std::nullopt if the key is absent or not numeric.
+         */
+        std::optional<long long> findNumericField(std::istream &in, const std::string_view key) {
+            std::string line;
+            while (std::getline(in, line)) {
+                if (line.compare(0, key.size(), key) != 0) continue;
+                std::istringstream fields(line.substr(key.size()));
+                long long value = 0;
+                if (fields >> value) return value;
+                return std::nullopt;
+            }
+            return std::nullopt;
         }
+
+    } // namespace
+
+    /**
+     * One unit of scheduled work, tracked from submission through completion.
+     *
+     * Workers write disjoint entries of `results`; `succeeded` and `failed`
+     * are appended under `mtx`. `done` is published last, so a waiter that
+     * observes it may read every other field without further locking.
+     */
+    struct Governor::BatchJob {
+        std::vector<ImageTask> tasks;
+        std::vector<std::optional<WrapperResult> > results;
+        std::vector<int> succeeded;
+        std::vector<int> failed;
+        std::atomic<size_t> remaining{0};
+        std::atomic<bool> done{false};
+        std::mutex mtx;
+        std::condition_variable cv;
+    };
+
+    /** Creates a governor bound to an image registry. Call initialize() before use. */
+    Governor::Governor(ImageRegistry &registry) : registry_(registry) {
     }
-    return size_t{1} << 30;
-}
 
+    /** Stops all worker threads. Equivalent to shutdown(). */
+    Governor::~Governor() { shutdown(); }
 
-void Governor::initialize(EngineConfig cfg) {
-    // Hardware-floor precondition check. thunder_architecture.md: "fails
-    // outright if unmet" — this throws rather than transitioning into any
-    // EngineState, because there's no initialized engine yet to be in one.
-    // Always against the real hardware count, independent of
-    // cfg.threadPoolSize below.
-    const int32_t hwThreads = queryHardwareThreadFloor();
-    if (hwThreads <= 0) {
-        throw std::runtime_error("Governor::initialize(): could not determine a usable thread count");
+    /**
+     * Returns the number of hardware threads of the machine.
+     *
+     * @throws EngineError ErrorCode::HardwareThreadCountUnavailable (A-class)
+     *         if the runtime cannot report a thread count. There is no safe
+     *         fallback: guessing would size the pool and thread limit wrongly.
+     */
+    int32_t Governor::queryHardwareThreadFloor() {
+        const auto count = std::thread::hardware_concurrency();
+        if (count == 0) {
+            throwError(ErrorCode::HardwareThreadCountUnavailable,
+                       "std::thread::hardware_concurrency() returned 0");
+        }
+        return static_cast<int32_t>(count);
     }
 
-    const int32_t poolSize = cfg.threadPoolSize.value_or(hwThreads);
-    if (poolSize <= 0) {
-        throw std::invalid_argument("Governor::initialize(): threadPoolSize override must be positive");
+    /**
+     * Returns the memory currently available to the system, in bytes, as
+     * reported by "MemAvailable" in /proc/meminfo.
+     *
+     * @throws EngineError ErrorCode::AvailableMemoryUnavailable (A-class) if
+     *         /proc/meminfo cannot be opened (including on platforms without
+     *         procfs) or has no valid, positive MemAvailable entry. There is
+     *         no safe fallback: the memory limit is derived from this value.
+     */
+    size_t Governor::queryAvailableMemoryBytes() {
+        constexpr const char *kMeminfoPath = "/proc/meminfo";
+        std::ifstream meminfo(kMeminfoPath);
+        if (!meminfo) {
+            throwError(ErrorCode::AvailableMemoryUnavailable,
+                       std::string("cannot open ") + kMeminfoPath);
+        }
+        const auto availableKb = findNumericField(meminfo, "MemAvailable:");
+        if (!availableKb || *availableKb <= 0) {
+            throwError(ErrorCode::AvailableMemoryUnavailable,
+                       std::string("no valid MemAvailable entry in ") + kMeminfoPath);
+        }
+        return static_cast<size_t>(*availableKb) * 1024;
     }
 
-    {
+    /**
+     * Boots the engine: validates the hardware, resolves the thread pool size
+     * and memory limit, starts the worker pool and the watchdog, and moves
+     * the engine to EngineState::Ready.
+     *
+     * All probing and validation happens before any state is changed or any
+     * thread is started. If one of them fails, the failure is recorded
+     * through raise() (lastError(), EngineState::Crashed, error callback) and
+     * rethrown, so initialization halts with nothing to clean up.
+     *
+     * @param engineConfig  Initial configuration; its overrides take precedence
+     *                      over values derived from the hardware.
+     * @throws EngineError  A-class, for any failure listed above.
+     */
+    void Governor::initialize(EngineConfig engineConfig) {
+        int32_t hwThreads = 0;
+        int32_t poolSize = 0;
+        size_t availableMemory = 0;
+        try {
+            // The hardware count is always the real one, independent of the
+            // threadPoolSize override below: it bounds threadLimit_.
+            hwThreads = queryHardwareThreadFloor();
+            availableMemory = queryAvailableMemoryBytes();
+
+            poolSize = engineConfig.threadPoolSize.value_or(hwThreads);
+            if (poolSize <= 0) {
+                throwError(ErrorCode::InvalidThreadPoolSize,
+                           "got " + std::to_string(poolSize));
+            }
+        } catch (const EngineError &error) {
+            raise(error);
+            throw;
+        }
+
+        {
+            std::lock_guard lock(configMutex_);
+            activeConfig_ = engineConfig;
+            pendingConfig_ = engineConfig;
+        }
+
+        const size_t limit = engineConfig.memoryLimitBytes.value_or(
+            static_cast<size_t>(static_cast<double>(availableMemory) * 0.9));
+        resolvedMemoryLimitBytes_.store(limit, std::memory_order_relaxed);
+
+        threadLimit_.store(hwThreads, std::memory_order_relaxed);
+        threadsInUse_.store(0, std::memory_order_relaxed);
+        shuttingDown_.store(false, std::memory_order_relaxed);
+
+        pool_.reserve(static_cast<size_t>(poolSize));
+        for (int32_t i = 0; i < poolSize; ++i) {
+            pool_.emplace_back(&Governor::workerLoop, this);
+        }
+        watchdog_ = std::thread(&Governor::watchdogLoop, this);
+
+        transitionTo(EngineState::Ready);
+    }
+
+    /**
+     * Registers an already-validated Lua script and returns a handle to it.
+     * Load once, run many times. Stub: no Lua parsing happens yet; the path is
+     * only stored.
+     */
+    PluginHandle Governor::loadPlugin(const std::string &path) {
+        std::lock_guard<std::mutex> lock(pluginsMutex_);
+        const uint64_t id = nextHandleId_++;
+        plugins_[id] = path;
+        return PluginHandle{id};
+    }
+
+    /**
+     * Executes the entry function of a loaded plugin.
+     *
+     * Latches the pending configuration, so a job finishes under the
+     * configuration it started with. Stub: the sol3 invocation is not wired up
+     * yet, so the engine goes Running and straight back to Ready, which keeps
+     * the watchdog and pulse machinery testable without Lua.
+     *
+     * @throws std::invalid_argument if the handle is invalid or unknown.
+     * @return An empty ResultHandle until a real ScriptResult exists.
+     */
+    ResultHandle Governor::runScript(PluginHandle handle) {
+        if (!handle.valid()) {
+            throw std::invalid_argument("runScript(): invalid PluginHandle");
+        }
+        {
+            std::lock_guard<std::mutex> lock(pluginsMutex_);
+            if (plugins_.find(handle.id) == plugins_.end()) {
+                throw std::invalid_argument("runScript(): unknown PluginHandle");
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(configMutex_);
+            activeConfig_ = pendingConfig_;
+        }
+
+        recordScriptHeartbeat();
+        scriptRunning_.store(true, std::memory_order_relaxed);
+        transitionTo(EngineState::Running);
+
+        scriptRunning_.store(false, std::memory_order_relaxed);
+        transitionTo(EngineState::Ready);
+
+        return ResultHandle{0};
+    }
+
+    /**
+     * Stops the watchdog and the worker pool and joins their threads. Workers
+     * finish the chunks already queued before exiting. Safe to call more than
+     * once.
+     */
+    void Governor::shutdown() {
+        shuttingDown_.store(true, std::memory_order_release);
+        queueCv_.notify_all();
+        for (auto &t: pool_) {
+            if (t.joinable()) t.join();
+        }
+        pool_.clear();
+        if (watchdog_.joinable()) watchdog_.join();
+    }
+
+    /**
+     * Stores a new configuration. It does not apply immediately: it is latched
+     * into the active configuration when the next job starts (runScript() or
+     * submitBatch()), so an in-flight job keeps the configuration it began with.
+     */
+    void Governor::setConfig(EngineConfig cfg) {
         std::lock_guard<std::mutex> lock(configMutex_);
-        activeConfig_ = cfg;
         pendingConfig_ = cfg;
     }
 
-    const size_t available = queryAvailableMemoryBytes();
-    const size_t limit = cfg.memoryLimitBytes.value_or(
-        static_cast<size_t>(static_cast<double>(available) * 0.9));
-    resolvedMemoryLimitBytes_.store(limit, std::memory_order_relaxed);
-
-    threadLimit_.store(hwThreads, std::memory_order_relaxed);
-    threadsInUse_.store(0, std::memory_order_relaxed);
-    shuttingDown_.store(false, std::memory_order_relaxed);
-
-    pool_.reserve(static_cast<size_t>(poolSize));
-    for (int32_t i = 0; i < poolSize; ++i) {
-        pool_.emplace_back(&Governor::workerLoop, this);
-    }
-    watchdog_ = std::thread(&Governor::watchdogLoop, this);
-
-    transitionTo(EngineState::Ready);
-}
-
-PluginHandle Governor::loadPlugin(const std::string& path) {
-    // STUB — see header. Vortex has already validated the script; this just
-    // reserves a handle. No Lua parsing happens here yet.
-    std::lock_guard<std::mutex> lock(pluginsMutex_);
-    const uint64_t id = nextHandleId_++;
-    plugins_[id] = path;
-    return PluginHandle{id};
-}
-
-ResultHandle Governor::runScript(PluginHandle handle) {
-    if (!handle.valid()) {
-        throw std::invalid_argument("runScript(): invalid PluginHandle");
-    }
-    {
-        std::lock_guard<std::mutex> lock(pluginsMutex_);
-        if (plugins_.find(handle.id) == plugins_.end()) {
-            throw std::invalid_argument("runScript(): unknown PluginHandle");
-        }
-    }
-
-    // Latch the active config for this run (architecture.md: "an in-flight
-    // job finishes under the config it started with").
-    {
+    /** Returns the active configuration, i.e. the one the current job runs under. */
+    EngineConfig Governor::config() const {
         std::lock_guard<std::mutex> lock(configMutex_);
-        activeConfig_ = pendingConfig_;
+        return activeConfig_;
     }
 
-    recordScriptHeartbeat();
-    scriptRunning_.store(true, std::memory_order_relaxed);
-    transitionTo(EngineState::Running);
-
-    // STUB — this is where the master thread would actually invoke sol3
-    // against the loaded Lua chunk. Until that's wired up, we just flip the
-    // state back so the lifecycle is exercisable end-to-end for testing the
-    // watchdog/pulse machinery independently of Lua being ready.
-    scriptRunning_.store(false, std::memory_order_relaxed);
-    transitionTo(EngineState::Ready);
-
-    return ResultHandle{0};  // no real ScriptResult yet — nothing ran
-}
-
-void Governor::shutdown() {
-    shuttingDown_.store(true, std::memory_order_release);
-    queueCv_.notify_all();
-    for (auto& t : pool_) {
-        if (t.joinable()) t.join();
-    }
-    pool_.clear();
-    if (watchdog_.joinable()) watchdog_.join();
-}
-
-// ---------------------------------------------------------------------------
-// Config / error / callbacks
-// ---------------------------------------------------------------------------
-
-void Governor::setConfig(EngineConfig cfg) {
-    std::lock_guard<std::mutex> lock(configMutex_);
-    pendingConfig_ = cfg;
-    // activeConfig_ deliberately untouched — see runScript()/submitBatch(),
-    // which latch pendingConfig_ -> activeConfig_ at the start of each job.
-}
-
-EngineConfig Governor::config() const {
-    std::lock_guard<std::mutex> lock(configMutex_);
-    return activeConfig_;
-}
-
-LastError Governor::lastError() const {
-    std::lock_guard<std::mutex> lock(errorMutex_);
-    return lastError_;
-}
-
-void Governor::setErrorCallback(ErrorCallback cb) {
-    std::lock_guard<std::mutex> lock(callbackMutex_);
-    errorCallback_ = std::move(cb);
-}
-
-void Governor::setPulseCallback(PulseCallback cb, std::chrono::milliseconds interval) {
-    std::lock_guard<std::mutex> lock(callbackMutex_);
-    pulseCallback_ = std::move(cb);
-    pulseInterval_ = interval;
-}
-
-void Governor::transitionTo(EngineState next) noexcept {
-    state_.store(next, std::memory_order_release);
-}
-
-void Governor::raise(FailureClass type, int code, const std::string& message) {
-    LastError err{type, code, message, std::chrono::system_clock::now()};
-    {
+    /** Returns the most recent error recorded by raise(). */
+    LastError Governor::lastError() const {
         std::lock_guard<std::mutex> lock(errorMutex_);
-        lastError_ = err;
+        return lastError_;
     }
 
-    // See file header for the class semantics ("who fixes it"):
-    //   A -> Crashed. Governor does not attempt recovery itself — see the
-    //        "ON RESTART" note in governor.hpp; Vortex must discard this
-    //        instance.
-    //   B -> handled internally; engine self-heals back to Ready. No new
-    //        instance needed — this is what makes a killed hung/misbehaving
-    //        plugin run a B and not an A.
-    //   C -> Degraded; a resource constraint (thread limit, task timeout)
-    //        was hit and reported straight through for the plugin to act
-    //        on. The engine itself keeps running.
-    //   D -> debug info only; no state transition. Callers should only
-    //        raise(D, ...) when enableDetailedLogging is on — see
-    //        runOneTask() for the pattern.
-    // NOTE: an ordinary per-item failure (bad image, bad params) is NOT
-    // routed through here at all — see runOneTask(). Only genuine
-    // engine-level constraint hits belong in this channel.
-    switch (type) {
-        case FailureClass::A: transitionTo(EngineState::Crashed); break;
-        case FailureClass::B: transitionTo(EngineState::Ready); break;
-        case FailureClass::C: transitionTo(EngineState::Degraded); break;
-        case FailureClass::D: break;
-    }
-
-    ErrorCallback cb;
-    {
+    /**
+     * Sets the callback invoked by raise() for every recorded error. The
+     * callback runs on whichever thread raised the error, so it must be
+     * thread-safe and must not block.
+     */
+    void Governor::setErrorCallback(ErrorCallback cb) {
         std::lock_guard<std::mutex> lock(callbackMutex_);
-        cb = errorCallback_;
-    }
-    if (cb) cb(err);
-}
-
-// ---------------------------------------------------------------------------
-// Metrics
-// ---------------------------------------------------------------------------
-
-size_t Governor::currentMemoryUsageBytes() const {
-    std::ifstream status("/proc/self/status");
-    if (!status) return 0;
-    std::string key, unit;
-    long long value = 0;
-    while (status >> key >> value >> unit) {
-        if (key == "VmRSS:") return static_cast<size_t>(value) * 1024;
-    }
-    return 0;
-}
-
-std::optional<double> Governor::averageProcessingSpeedMs() const {
-    if (!config().metricsEnabled) return std::nullopt;
-    // TODO: wire up once per-task timing is actually being recorded in
-    // runOneTask(). Returning 0 here (rather than nullopt) would look like
-    // a measured value, which is exactly the confusion metricsEnabled
-    // gating is meant to prevent — so this stays nullopt until it's real.
-    return std::nullopt;
-}
-
-// ---------------------------------------------------------------------------
-// Master-thread liveness
-// ---------------------------------------------------------------------------
-
-void Governor::recordScriptHeartbeat() noexcept {
-    using namespace std::chrono;
-    lastMasterPulseMs_.store(
-        duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count(),
-        std::memory_order_relaxed);
-}
-
-// ---------------------------------------------------------------------------
-// Thread-limit gate
-// ---------------------------------------------------------------------------
-
-bool Governor::tryAcquireThreadSlot() noexcept {
-    int32_t inUse = threadsInUse_.load(std::memory_order_relaxed);
-    const int32_t limit = threadLimit_.load(std::memory_order_relaxed);
-    while (inUse < limit) {
-        if (threadsInUse_.compare_exchange_weak(inUse, inUse + 1, std::memory_order_acq_rel)) {
-            return true;
-        }
-    }
-    return false;  // THREAD LIMIT | C — caller's request just isn't scheduled
-}
-
-void Governor::releaseThreadSlot() noexcept {
-    threadsInUse_.fetch_sub(1, std::memory_order_acq_rel);
-}
-
-// ---------------------------------------------------------------------------
-// Task timeout resolution (Note 2's priority chain: user > plugin > default)
-// ---------------------------------------------------------------------------
-
-void Governor::setPluginTaskTimeoutOverride(std::optional<uint32_t> ms) noexcept {
-    pluginTaskTimeoutOverrideMs_.store(ms ? static_cast<int64_t>(*ms) : -1, std::memory_order_relaxed);
-}
-
-uint32_t Governor::resolveTaskTimeoutMs() const {
-    const EngineConfig cfg = config();
-    if (cfg.taskTimeoutMs) return *cfg.taskTimeoutMs;                       // 1. user-defined
-    const int64_t pluginMs = pluginTaskTimeoutOverrideMs_.load(std::memory_order_relaxed);
-    if (pluginMs >= 0) return static_cast<uint32_t>(pluginMs);              // 2. plugin-defined
-    return 5000;                                                            // 3. default (V1)
-}
-
-// ---------------------------------------------------------------------------
-// Scheduling: sequential jobs, each split into equal chunks across threads
-// ---------------------------------------------------------------------------
-
-void Governor::dispatchChunksLocked(const std::shared_ptr<BatchJob>& job) {
-    const size_t n = job->tasks.size();
-    const size_t poolSize = pool_.size();
-    // Never split into more chunks than there are images, and never more
-    // than one chunk per worker thread.
-    const size_t chunkCount = std::max<size_t>(1, std::min(n, poolSize));
-    const size_t base = n / chunkCount;
-    const size_t remainder = n % chunkCount;  // first `remainder` chunks get one extra task
-
-    size_t start = 0;
-    for (size_t c = 0; c < chunkCount; ++c) {
-        const size_t size = base + (c < remainder ? 1 : 0);
-        if (size == 0) break;  // fewer tasks than pool slots — later chunks are empty, stop
-        queue_.push_back(ChunkAssignment{job, start, start + size});
-        start += size;
-    }
-}
-
-void Governor::advanceToNextJob() {
-    std::shared_ptr<BatchJob> next;
-    {
-        std::lock_guard<std::mutex> lock(queueMutex_);
-        currentJob_.reset();  // the job that just finished is no longer current
-        if (!pendingJobs_.empty()) {
-            next = pendingJobs_.front();
-            pendingJobs_.pop_front();
-            currentJob_ = next;
-            dispatchChunksLocked(next);
-        }
-    }
-    if (next) queueCv_.notify_all();
-    // If there's nothing pending, worker threads simply find queue_ empty
-    // and go back to waiting — no explicit "idle" state needed.
-}
-
-ResultHandle Governor::submitBatch(std::vector<ImageTask> perImageTasks) {
-    if (perImageTasks.empty()) {
-        throw std::invalid_argument("submitBatch(): no tasks given");
+        errorCallback_ = std::move(cb);
     }
 
-    // Latch config for this job, same as runScript().
-    {
-        std::lock_guard<std::mutex> lock(configMutex_);
-        activeConfig_ = pendingConfig_;
+    /**
+     * Sets the heartbeat callback and its interval. The watchdog thread calls
+     * it with the current EngineState once per interval; Vortex uses the
+     * stream of pulses to detect a crashed or frozen engine.
+     */
+    void Governor::setPulseCallback(PulseCallback cb, std::chrono::milliseconds interval) {
+        std::lock_guard<std::mutex> lock(callbackMutex_);
+        pulseCallback_ = std::move(cb);
+        pulseInterval_ = interval;
     }
 
-    auto job = std::make_shared<BatchJob>();
-    job->tasks = std::move(perImageTasks);
-    job->results.resize(job->tasks.size());
-    job->remaining.store(job->tasks.size(), std::memory_order_relaxed);
-
-    uint64_t id;
-    {
-        std::lock_guard<std::mutex> lock(jobsMutex_);
-        id = nextHandleId_++;
-        jobs_[id] = job;
+    /** Publishes a new engine state. */
+    void Governor::transitionTo(EngineState next) noexcept {
+        state_.store(next, std::memory_order_release);
     }
 
-    // Jobs are strictly sequential: if one is already running, this one
-    // just waits its turn in pendingJobs_ (FIFO, currently unbounded — see
-    // the maxQueueDepth_ note in governor.hpp). Only ever one job's chunks
-    // sit in `queue_` at a time.
-    {
-        std::lock_guard<std::mutex> lock(queueMutex_);
-        if (currentJob_) {
-            pendingJobs_.push_back(job);
-        } else {
-            currentJob_ = job;
-            dispatchChunksLocked(job);
-        }
-    }
-    queueCv_.notify_all();
-    return ResultHandle{id};
-}
-
-bool Governor::isReady(ResultHandle handle) const {
-    std::shared_ptr<BatchJob> job;
-    {
-        std::lock_guard<std::mutex> lock(jobsMutex_);
-        auto it = jobs_.find(handle.id);
-        if (it == jobs_.end()) throw std::out_of_range("isReady(): unknown ResultHandle");
-        job = it->second;
-    }
-    return job->done.load(std::memory_order_acquire);
-}
-
-ScriptResult Governor::wait(ResultHandle handle) {
-    std::shared_ptr<BatchJob> job;
-    {
-        std::lock_guard<std::mutex> lock(jobsMutex_);
-        auto it = jobs_.find(handle.id);
-        if (it == jobs_.end()) throw std::out_of_range("wait(): unknown ResultHandle");
-        job = it->second;
-    }
-    {
-        std::unique_lock<std::mutex> lock(job->mtx);
-        job->cv.wait(lock, [&] { return job->done.load(std::memory_order_acquire); });
+    /**
+     * Records an engine failure by code, building the error from the catalog.
+     * Shorthand for raise(EngineError(code, detail)).
+     *
+     * @param code    Catalog code of the failure.
+     * @param detail  Optional occurrence-specific context.
+     */
+    void Governor::raise(const ErrorCode code, const std::string &detail) {
+        raise(EngineError(code, detail));
     }
 
-    ScriptResult result;
-    result.succeeded = job->succeeded;
-    result.failed = job->failed;
-    for (auto& r : job->results) {
-        if (!r) continue;
-        if (r->hasImage()) result.images.push_back(r->image());
-        if (r->hasData()) result.data.push_back(NamedData{std::string{}, r->data()});
-    }
-
-    std::lock_guard<std::mutex> lock(jobsMutex_);
-    jobs_.erase(handle.id);
-    return result;
-}
-
-void Governor::recordOutcome(BatchJob& job, size_t index, bool ok) {
-    {
-        std::lock_guard<std::mutex> lock(job.mtx);
-        if (ok) job.succeeded.push_back(static_cast<int>(index));
-        else job.failed.push_back(static_cast<int>(index));
-    }
-    if (job.remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        // Last outstanding item for this job, across every chunk — by
-        // definition every worker holding a piece of it has already
-        // finished calling recordOutcome for its own slice (see
-        // dispatchChunksLocked()'s doc comment for why this is safe to act
-        // on immediately rather than waiting for those workers to return
-        // to workerLoop() first).
+    /**
+     * Records an engine failure: stores it as lastError(), applies the state
+     * transition of its class, and notifies the error callback.
+     *
+     * Class semantics:
+     *  - A: EngineState::Crashed. The Governor does not attempt recovery;
+     *       Vortex must discard this instance and restart the engine.
+     *  - B: handled internally; the engine returns to Ready. This is why a
+     *       killed hung plugin is a B-class failure and not an A.
+     *  - C: EngineState::Degraded. A resource constraint (thread limit, task
+     *       timeout) was hit and is reported for the plugin to act on; the
+     *       engine keeps running.
+     *  - D: debug information. No state transition. Raise it only when
+     *       enableDetailedLogging is on.
+     *
+     * An ordinary per-item failure (bad image, bad parameters) is not raised
+     * at all; see runOneTask(). Only engine-level constraint hits belong here.
+     */
+    void Governor::raise(const EngineError &error) {
+        const LastError record{
+            error.failureClass(), static_cast<int>(error.code()), error.what(), error.timestamp()
+        };
         {
-            std::lock_guard<std::mutex> lock(job.mtx);
-            job.done.store(true, std::memory_order_release);
-        }
-        job.cv.notify_all();
-        advanceToNextJob();
-    }
-}
-
-void Governor::runOneTask(const std::shared_ptr<BatchJob>& job, size_t index) {
-    const ImageTask& task = job->tasks[index];
-    const EngineConfig cfg = config();
-
-    // An ordinary per-item failure (corrupt image, bad params rejected by
-    // OpenCV) is data, not an engine-health event — see the file header's
-    // "IMPORTANT" note. It goes straight into job->failed for the plugin to
-    // see via ScriptResult; it must NOT go through raise(C, ...), or every
-    // bad image in a batch would look identical to a real thread-limit hit
-    // to anything listening on the error callback. The only visibility it
-    // gets is an opt-in D-class debug note.
-    auto recordItemFailure = [&](const std::exception& e) {
-        if (cfg.enableDetailedLogging) {
-            raise(FailureClass::D, 0, std::string("item failed (data, not an engine fault): ") + e.what());
-        }
-        recordOutcome(*job, index, false);
-    };
-
-    auto runInline = [&]() {
-        try {
-            job->results[index] = task();
-            recordOutcome(*job, index, true);
-        } catch (const std::exception& e) {
-            recordItemFailure(e);
-        }
-    };
-
-    if (!cfg.enableHangProtection) {
-        runInline();
-        return;
-    }
-
-    // Preemptive timeout needs a helper thread — an arbitrary blocking
-    // OpenCV call can't be interrupted in place, only abandoned. This is
-    // the same soft-hang limitation thunder_architecture.md already flags
-    // for enable_hang_protection=false, just scoped to a single task
-    // instead of the whole engine: we stop *waiting* on the timeout, but
-    // the underlying OS thread may keep running until it finishes on its
-    // own. A background reaper below reclaims its thread-limit slot once
-    // that eventually happens, so the leak isn't permanent.
-    if (!tryAcquireThreadSlot()) {
-        // Genuine engine-level constraint (THREAD_LIMIT) — this IS a
-        // C-class event: reported straight through, engine keeps running,
-        // the plugin decides what to do. Degrades gracefully to running
-        // the item without preemption rather than dropping it outright.
-        raise(FailureClass::C, 1, "thread limit reached; running task without hang protection");
-        runInline();
-        return;
-    }
-
-    auto promise = std::make_shared<std::promise<WrapperResult>>();
-    std::future<WrapperResult> future = promise->get_future();
-    std::thread runner([task, promise]() {
-        try {
-            promise->set_value(task());
-        } catch (...) {
-            try { promise->set_exception(std::current_exception()); } catch (...) {}
-        }
-    });
-
-    const auto timeoutMs = resolveTaskTimeoutMs();
-    if (future.wait_for(std::chrono::milliseconds(timeoutMs)) == std::future_status::timeout) {
-        // Genuine engine-level constraint (task_timeout_ms) — also
-        // C-class, same reasoning as the thread-limit branch above.
-        raise(FailureClass::C, 2, "task exceeded task_timeout_ms; abandoning (soft-hang caveat)");
-        recordOutcome(*job, index, false);
-        runner.detach();
-        std::thread([this, fut = std::move(future)]() mutable {
-            fut.wait();          // best-effort reclaim once/if it finishes
-            releaseThreadSlot();
-        }).detach();
-        return;
-    }
-
-    releaseThreadSlot();
-    runner.join();
-    try {
-        job->results[index] = future.get();
-        recordOutcome(*job, index, true);
-    } catch (const std::exception& e) {
-        recordItemFailure(e);
-    }
-}
-
-void Governor::workerLoop() {
-    for (;;) {
-        ChunkAssignment chunk;
-        {
-            std::unique_lock<std::mutex> lock(queueMutex_);
-            queueCv_.wait(lock, [this] {
-                return shuttingDown_.load(std::memory_order_acquire) || !queue_.empty();
-            });
-            if (shuttingDown_.load(std::memory_order_acquire) && queue_.empty()) {
-                return;
-            }
-            chunk = std::move(queue_.front());
-            queue_.pop_front();
-        }
-        // A chunk is one contiguous slice of the current job — process it
-        // to completion (one runOneTask() per index) before going back to
-        // look for more work, rather than returning to the queue after
-        // every single image. This is the "equal division of labor" part:
-        // dispatchChunksLocked() already decided this worker's share up
-        // front, so there's no per-image queue contention to arbitrate.
-        for (size_t i = chunk.start; i < chunk.end; ++i) {
-            runOneTask(chunk.job, i);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Watchdog: master-thread liveness + Governor -> Vortex heartbeat
-// ---------------------------------------------------------------------------
-
-void Governor::watchdogLoop() {
-    using namespace std::chrono;
-    auto lastPulseSent = steady_clock::now();
-
-    while (!shuttingDown_.load(std::memory_order_acquire)) {
-        std::this_thread::sleep_for(milliseconds(100));
-
-        if (scriptRunning_.load(std::memory_order_relaxed) && config().enableHangProtection) {
-            const auto nowMs = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-            const auto lastMs = lastMasterPulseMs_.load(std::memory_order_relaxed);
-            // NOTE: no dedicated master_pulse_timeout_ms parameter exists
-            // yet in thunder_architecture.md's config table — this reuses
-            // task_timeout_ms with a heuristic multiplier as a placeholder.
-            // Worth formalizing as its own knob once this is validated.
-            const int64_t masterTimeoutMs = static_cast<int64_t>(resolveTaskTimeoutMs()) * 4;
-            if (lastMs != 0 && (nowMs - lastMs) > masterTimeoutMs) {
-                scriptRunning_.store(false, std::memory_order_relaxed);
-                // B-class: self-healed back to Ready inside raise(), no
-                // restart() requested from Vortex. See conversation notes
-                // on why a killed/hung script is B and not A.
-                raise(FailureClass::B, 10,
-                      "master thread missed its pulse deadline — presumed hung; killed and reset to Ready");
-            }
+            std::lock_guard<std::mutex> lock(errorMutex_);
+            lastError_ = record;
         }
 
-        PulseCallback cb;
-        std::chrono::milliseconds interval{};
+        switch (error.failureClass()) {
+            case FailureClass::A: transitionTo(EngineState::Crashed);
+                break;
+            case FailureClass::B: transitionTo(EngineState::Ready);
+                break;
+            case FailureClass::C: transitionTo(EngineState::Degraded);
+                break;
+            case FailureClass::D: break;
+        }
+
+        ErrorCallback cb;
         {
             std::lock_guard<std::mutex> lock(callbackMutex_);
-            cb = pulseCallback_;
-            interval = pulseInterval_;
+            cb = errorCallback_;
         }
-        if (cb && (steady_clock::now() - lastPulseSent) >= interval) {
-            cb(state());
-            lastPulseSent = steady_clock::now();
+        if (cb) cb(record);
+    }
+
+    /**
+     * Returns the resident set size (RSS) of this process in bytes, or 0 if
+     * it cannot be read.
+     */
+    size_t Governor::currentMemoryUsageBytes() const {
+        std::ifstream status("/proc/self/status");
+        if (!status) return 0;
+        std::string key, unit;
+        long long value = 0;
+        while (status >> key >> value >> unit) {
+            if (key == "VmRSS:") return static_cast<size_t>(value) * 1024;
+        }
+        return 0;
+    }
+
+    /**
+     * Returns the average time per task in milliseconds, or std::nullopt when
+     * metrics are disabled. Also nullopt until per-task timing is recorded in
+     * runOneTask(): returning 0 would look like a measurement, which is the
+     * confusion metricsEnabled gating exists to prevent.
+     */
+    std::optional<double> Governor::averageProcessingSpeedMs() const {
+        if (!config().metricsEnabled) return std::nullopt;
+        return std::nullopt;
+    }
+
+    /** Marks the script's master thread as alive right now. Called by the script runner. */
+    void Governor::recordScriptHeartbeat() noexcept {
+        using namespace std::chrono;
+        lastMasterPulseMs_.store(
+            duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count(),
+            std::memory_order_relaxed);
+    }
+
+    /**
+     * Tries to reserve one slot under the engine's thread limit.
+     *
+     * @return true if a slot was reserved (release it with releaseThreadSlot()),
+     *         false if the limit is reached. The caller reports that case as
+     *         ErrorCode::ThreadLimitReached; the requested work is not scheduled.
+     */
+    bool Governor::tryAcquireThreadSlot() noexcept {
+        int32_t inUse = threadsInUse_.load(std::memory_order_relaxed);
+        const int32_t limit = threadLimit_.load(std::memory_order_relaxed);
+        while (inUse < limit) {
+            if (threadsInUse_.compare_exchange_weak(inUse, inUse + 1, std::memory_order_acq_rel)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Returns a slot obtained from tryAcquireThreadSlot(). */
+    void Governor::releaseThreadSlot() noexcept {
+        threadsInUse_.fetch_sub(1, std::memory_order_acq_rel);
+    }
+
+    /**
+     * Sets or clears the task timeout requested by the running plugin.
+     * Takes part in resolveTaskTimeoutMs(); a user-defined value still wins.
+     *
+     * @param ms  Timeout in milliseconds, or std::nullopt to clear the override.
+     */
+    void Governor::setPluginTaskTimeoutOverride(std::optional<uint32_t> ms) noexcept {
+        pluginTaskTimeoutOverrideMs_.store(ms ? static_cast<int64_t>(*ms) : -1, std::memory_order_relaxed);
+    }
+
+    /**
+     * Resolves the effective task timeout in milliseconds by priority:
+     * user-defined (EngineConfig), then plugin-defined, then the engine
+     * default of 5000 ms (V1).
+     */
+    uint32_t Governor::resolveTaskTimeoutMs() const {
+        const EngineConfig cfg = config();
+        if (cfg.taskTimeoutMs) return *cfg.taskTimeoutMs;
+        const int64_t pluginMs = pluginTaskTimeoutOverrideMs_.load(std::memory_order_relaxed);
+        if (pluginMs >= 0) return static_cast<uint32_t>(pluginMs);
+        return 5000;
+    }
+
+    /**
+     * Splits a job into contiguous chunks and appends them to the work queue.
+     * There is at most one chunk per worker thread and never more chunks than
+     * tasks, and chunk sizes differ by at most one. Each worker later runs one
+     * whole chunk, so no per-image queue contention exists.
+     *
+     * The caller must hold queueMutex_.
+     */
+    void Governor::dispatchChunksLocked(const std::shared_ptr<BatchJob> &job) {
+        const size_t n = job->tasks.size();
+        const size_t poolSize = pool_.size();
+        const size_t chunkCount = std::max<size_t>(1, std::min(n, poolSize));
+        const size_t base = n / chunkCount;
+        const size_t remainder = n % chunkCount; // the first `remainder` chunks get one extra task
+
+        size_t start = 0;
+        for (size_t c = 0; c < chunkCount; ++c) {
+            const size_t size = base + (c < remainder ? 1 : 0);
+            if (size == 0) break;
+            queue_.push_back(ChunkAssignment{job, start, start + size});
+            start += size;
         }
     }
-}
 
-}  // namespace thunder
+    /**
+     * Called when the current job has finished. Clears it and, if another job
+     * is waiting in pendingJobs_, makes it current and queues its chunks.
+     * Workers that find the queue empty simply go back to waiting.
+     */
+    void Governor::advanceToNextJob() {
+        std::shared_ptr<BatchJob> next;
+        {
+            std::lock_guard<std::mutex> lock(queueMutex_);
+            currentJob_.reset();
+            if (!pendingJobs_.empty()) {
+                next = pendingJobs_.front();
+                pendingJobs_.pop_front();
+                currentJob_ = next;
+                dispatchChunksLocked(next);
+            }
+        }
+        if (next) queueCv_.notify_all();
+    }
+
+    /**
+     * Schedules one task per image as a single job and returns immediately.
+     *
+     * Jobs run strictly one after another: if a job is already running, this
+     * one waits in pendingJobs_ (FIFO, currently unbounded). Only one job's
+     * chunks are ever in the work queue. The pending configuration is latched
+     * into the active one, as in runScript().
+     *
+     * @throws std::invalid_argument if no tasks are given.
+     * @return Handle for isReady() and wait().
+     */
+    ResultHandle Governor::submitBatch(std::vector<ImageTask> perImageTasks) {
+        if (perImageTasks.empty()) {
+            throw std::invalid_argument("submitBatch(): no tasks given");
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(configMutex_);
+            activeConfig_ = pendingConfig_;
+        }
+
+        auto job = std::make_shared<BatchJob>();
+        job->tasks = std::move(perImageTasks);
+        job->results.resize(job->tasks.size());
+        job->remaining.store(job->tasks.size(), std::memory_order_relaxed);
+
+        uint64_t id;
+        {
+            std::lock_guard<std::mutex> lock(jobsMutex_);
+            id = nextHandleId_++;
+            jobs_[id] = job;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(queueMutex_);
+            if (currentJob_) {
+                pendingJobs_.push_back(job);
+            } else {
+                currentJob_ = job;
+                dispatchChunksLocked(job);
+            }
+        }
+        queueCv_.notify_all();
+        return ResultHandle{id};
+    }
+
+    /**
+     * Non-blocking check of whether a submitted job has finished.
+     *
+     * @throws std::out_of_range if the handle is unknown or already consumed by wait().
+     */
+    bool Governor::isReady(ResultHandle handle) const {
+        std::shared_ptr<BatchJob> job;
+        {
+            std::lock_guard<std::mutex> lock(jobsMutex_);
+            auto it = jobs_.find(handle.id);
+            if (it == jobs_.end()) throw std::out_of_range("isReady(): unknown ResultHandle");
+            job = it->second;
+        }
+        return job->done.load(std::memory_order_acquire);
+    }
+
+    /**
+     * Blocks until the job finishes, then collects its ScriptResult and
+     * forgets the job, so a handle can be waited on only once.
+     *
+     * @throws std::out_of_range if the handle is unknown or already consumed.
+     */
+    ScriptResult Governor::wait(ResultHandle handle) {
+        std::shared_ptr<BatchJob> job;
+        {
+            std::lock_guard<std::mutex> lock(jobsMutex_);
+            auto it = jobs_.find(handle.id);
+            if (it == jobs_.end()) throw std::out_of_range("wait(): unknown ResultHandle");
+            job = it->second;
+        }
+        {
+            std::unique_lock<std::mutex> lock(job->mtx);
+            job->cv.wait(lock, [&] { return job->done.load(std::memory_order_acquire); });
+        }
+
+        ScriptResult result;
+        result.succeeded = job->succeeded;
+        result.failed = job->failed;
+        for (auto &r: job->results) {
+            if (!r) continue;
+            if (r->hasImage()) result.images.push_back(r->image());
+            if (r->hasData()) result.data.push_back(NamedData{std::string{}, r->data()});
+        }
+
+        std::lock_guard<std::mutex> lock(jobsMutex_);
+        jobs_.erase(handle.id);
+        return result;
+    }
+
+    /**
+     * Records the outcome of one task. The call that accounts for the last
+     * outstanding task of a job marks it done, wakes its waiters and starts
+     * the next pending job. That is safe to do immediately: every worker
+     * holding a slice of the job has already recorded its own outcomes.
+     */
+    void Governor::recordOutcome(BatchJob &job, size_t index, bool ok) {
+        {
+            std::lock_guard<std::mutex> lock(job.mtx);
+            if (ok) job.succeeded.push_back(static_cast<int>(index));
+            else job.failed.push_back(static_cast<int>(index));
+        }
+        if (job.remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            {
+                std::lock_guard<std::mutex> lock(job.mtx);
+                job.done.store(true, std::memory_order_release);
+            }
+            job.cv.notify_all();
+            advanceToNextJob();
+        }
+    }
+
+    /**
+     * Runs one task of a job and records its outcome.
+     *
+     * An ordinary per-item failure (corrupt image, parameters rejected by
+     * OpenCV) is data, not an engine-health event: it goes into the job's
+     * failed list for the plugin to read from ScriptResult and is never raised
+     * as a C-class error. Otherwise every bad image in a batch would look like
+     * a real thread-limit hit to anything listening on the error callback. Its
+     * only other visibility is an opt-in D-class note (ErrorCode::ItemFailed).
+     *
+     * With hang protection disabled the task runs inline. With it enabled the
+     * task runs on a helper thread that is waited on for the resolved task
+     * timeout. Two engine-level constraints can be hit, both reported as
+     * C-class errors while the engine keeps running:
+     *  - ThreadLimitReached: no slot for a helper thread, so the task runs
+     *    inline without preemption instead of being dropped.
+     *  - TaskTimeout: the task is recorded as failed and abandoned.
+     */
+    void Governor::runOneTask(const std::shared_ptr<BatchJob> &job, size_t index) {
+        const ImageTask &task = job->tasks[index];
+        const EngineConfig cfg = config();
+
+        auto recordItemFailure = [&](const std::exception &e) {
+            if (cfg.enableDetailedLogging) {
+                raise(ErrorCode::ItemFailed, e.what());
+            }
+            recordOutcome(*job, index, false);
+        };
+
+        auto runInline = [&]() {
+            try {
+                job->results[index] = task();
+                recordOutcome(*job, index, true);
+            } catch (const std::exception &e) {
+                recordItemFailure(e);
+            }
+        };
+
+        if (!cfg.enableHangProtection) {
+            runInline();
+            return;
+        }
+
+        if (!tryAcquireThreadSlot()) {
+            raise(ErrorCode::ThreadLimitReached);
+            runInline();
+            return;
+        }
+
+        auto promise = std::make_shared<std::promise<WrapperResult> >();
+        std::future<WrapperResult> future = promise->get_future();
+        std::thread runner([task, promise]() {
+            try {
+                promise->set_value(task());
+            } catch (...) {
+                try { promise->set_exception(std::current_exception()); } catch (...) {
+                }
+            }
+        });
+
+        const auto timeoutMs = resolveTaskTimeoutMs();
+        if (future.wait_for(std::chrono::milliseconds(timeoutMs)) == std::future_status::timeout) {
+            raise(ErrorCode::TaskTimeout);
+            recordOutcome(*job, index, false);
+            // A blocking OpenCV call cannot be interrupted, only abandoned.
+            // The runner is detached and a reaper thread returns its thread
+            // slot once, and if, the call eventually finishes. Until then the
+            // slot stays occupied (the soft-hang caveat).
+            runner.detach();
+            std::thread([this, fut = std::move(future)]() mutable {
+                fut.wait();
+                releaseThreadSlot();
+            }).detach();
+            return;
+        }
+
+        releaseThreadSlot();
+        runner.join();
+        try {
+            job->results[index] = future.get();
+            recordOutcome(*job, index, true);
+        } catch (const std::exception &e) {
+            recordItemFailure(e);
+        }
+    }
+
+    /**
+     * Body of every pool thread. Waits for chunks on the work queue and runs
+     * each one to completion, one runOneTask() per index, before taking the
+     * next. The split into chunks was decided up front by
+     * dispatchChunksLocked(). Exits once shutdown() is requested and the
+     * queue is drained.
+     */
+    void Governor::workerLoop() {
+        for (;;) {
+            ChunkAssignment chunk;
+            {
+                std::unique_lock<std::mutex> lock(queueMutex_);
+                queueCv_.wait(lock, [this] {
+                    return shuttingDown_.load(std::memory_order_acquire) || !queue_.empty();
+                });
+                if (shuttingDown_.load(std::memory_order_acquire) && queue_.empty()) {
+                    return;
+                }
+                chunk = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            for (size_t i = chunk.start; i < chunk.end; ++i) {
+                runOneTask(chunk.job, i);
+            }
+        }
+    }
+
+    /**
+     * Body of the watchdog thread; wakes every 100 ms and does two things:
+     *  - While a script is running with hang protection on, checks the master
+     *    thread's last heartbeat. A missed deadline raises
+     *    ErrorCode::MasterPulseMissed (B-class): the script is considered
+     *    killed and the engine returns to Ready without a restart. No
+     *    dedicated timeout setting exists yet, so the deadline is four times
+     *    the resolved task timeout, as a placeholder until it gets its own
+     *    parameter.
+     *  - Sends the pulse callback to Vortex once per configured interval.
+     */
+    void Governor::watchdogLoop() {
+        using namespace std::chrono;
+        auto lastPulseSent = steady_clock::now();
+
+        while (!shuttingDown_.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(milliseconds(100));
+
+            if (scriptRunning_.load(std::memory_order_relaxed) && config().enableHangProtection) {
+                const auto nowMs = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+                const auto lastMs = lastMasterPulseMs_.load(std::memory_order_relaxed);
+                const int64_t masterTimeoutMs = static_cast<int64_t>(resolveTaskTimeoutMs()) * 4;
+                if (lastMs != 0 && (nowMs - lastMs) > masterTimeoutMs) {
+                    scriptRunning_.store(false, std::memory_order_relaxed);
+                    raise(ErrorCode::MasterPulseMissed);
+                }
+            }
+
+            PulseCallback cb;
+            std::chrono::milliseconds interval{};
+            {
+                std::lock_guard<std::mutex> lock(callbackMutex_);
+                cb = pulseCallback_;
+                interval = pulseInterval_;
+            }
+            if (cb && (steady_clock::now() - lastPulseSent) >= interval) {
+                cb(state());
+                lastPulseSent = steady_clock::now();
+            }
+        }
+    }
+
+} // namespace thunder

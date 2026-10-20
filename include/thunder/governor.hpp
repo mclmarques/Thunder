@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "thunder/error.hpp"
 #include "thunder/image.hpp"
 #include "thunder/wrapper_result.hpp"
 
@@ -27,8 +28,6 @@ enum class EngineState : uint8_t {
     Degraded,
     Crashed,
 };
-
-enum class FailureClass : uint8_t { A, B, C, D };
 
 struct LastError {
     FailureClass type = FailureClass::D;
@@ -88,7 +87,7 @@ public:
     Governor(const Governor&) = delete;
     Governor& operator=(const Governor&) = delete;
 
-    void initialize(EngineConfig cfg);
+    void initialize(EngineConfig engineConfig);
 
     // STUB: real implementation needs the Vortex-side script validator and
     // the sol3 script-loading path. What's here today just reserves a
@@ -170,7 +169,19 @@ private:
     void advanceToNextJob();
 
     void transitionTo(EngineState next) noexcept;
-    void raise(FailureClass type, int code, const std::string& message);
+
+    /**
+     * Records an engine failure by catalog code. Shorthand for
+     * raise(EngineError(code, detail)).
+     */
+    void raise(ErrorCode code, const std::string& detail = {});
+
+    /**
+     * Records an engine failure: stores it as lastError(), applies the state
+     * transition of its failure class and notifies the error callback.
+     */
+    void raise(const EngineError& error);
+
     [[nodiscard]] uint32_t resolveTaskTimeoutMs() const;
     static size_t queryAvailableMemoryBytes();
     static int32_t queryHardwareThreadFloor();

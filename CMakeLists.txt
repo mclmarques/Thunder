@@ -49,9 +49,15 @@ file(GLOB THUNDER_PUBLIC_HEADERS CONFIGURE_DEPENDS "include/thunder/*.hpp")
 #    image_impl.cpp is new — image_impl.hpp only had declarations before;
 #    without its .cpp, ImageRegistry/toMat/fromMat are declared but never
 #    defined, so anything calling them (every generated op) fails to link.
+#
+#    error.cpp defines the error catalog and EngineError (see
+#    include/thunder/error.hpp, which the public-header glob above already
+#    covers). governor.cpp depends on it, and so will every future caller
+#    of throwError().
 add_library(Thunder SHARED
         src/image_impl.hpp
         src/image_impl.cpp
+        src/error.cpp
         src/governor.cpp
         src/op_registry_core.cpp
         ${THUNDER_PUBLIC_HEADERS}
@@ -76,6 +82,14 @@ target_link_libraries(Thunder
         PRIVATE
         ${OpenCV_LIBS}
         Threads::Threads
+)
+
+# errorInfo() in src/error.cpp has no `default:` label on purpose, so that
+# adding an ErrorCode without a catalog entry is a compile error rather than
+# a silent "Unknown". That guarantee only holds if -Wswitch is an error.
+target_compile_options(Thunder
+        PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Werror=switch>
 )
 
 target_compile_definitions(Thunder
