@@ -44,15 +44,13 @@ namespace thunder {
     /**
      * One unit of scheduled work, tracked from submission through completion.
      *
-     * Workers write disjoint entries of `results`; `succeeded` and `failed`
-     * are appended under `mtx`. `done` is published last, so a waiter that
+     * `items[i]` belongs to `tasks[i]` and is written by exactly one worker,
+     * so no lock is needed for it. `done` is published last, so a waiter that
      * observes it may read every other field without further locking.
      */
     struct Governor::BatchJob {
         std::vector<ImageTask> tasks;
-        std::vector<std::optional<WrapperResult> > results;
-        std::vector<int> succeeded;
-        std::vector<int> failed;
+        std::vector<ItemResult> items;
         std::atomic<size_t> remaining{0};
         std::atomic<bool> done{false};
         std::mutex mtx;
@@ -478,7 +476,11 @@ namespace thunder {
 
         auto job = std::make_shared<BatchJob>();
         job->tasks = std::move(perImageTasks);
-        job->results.resize(job->tasks.size());
+        job->items.resize(job->tasks.size());
+        for (size_t i = 0; i < job->items.size(); ++i) {
+            job->items[i].index = static_cast<int>(i);
+            job->items[i].error = "task did not run";  // overwritten by the worker
+        }
         job->remaining.store(job->tasks.size(), std::memory_order_relaxed);
 
         uint64_t id;
@@ -537,13 +539,8 @@ namespace thunder {
         }
 
         ScriptResult result;
-        result.succeeded = job->succeeded;
-        result.failed = job->failed;
-        for (auto &r: job->results) {
-            if (!r) continue;
-            if (r->hasImage()) result.images.push_back(r->image());
-            if (r->hasData()) result.data.push_back(NamedData{std::string{}, r->data()});
-        }
+        result.items = std::move(job->items);
+        result.finalize();
 
         std::lock_guard<std::mutex> lock(jobsMutex_);
         jobs_.erase(handle.id);
@@ -551,17 +548,14 @@ namespace thunder {
     }
 
     /**
-     * Records the outcome of one task. The call that accounts for the last
+     * Stores the outcome of one task. The call that accounts for the last
      * outstanding task of a job marks it done, wakes its waiters and starts
      * the next pending job. That is safe to do immediately: every worker
-     * holding a slice of the job has already recorded its own outcomes.
+     * holding a slice of the job has already stored its own outcomes.
      */
-    void Governor::recordOutcome(BatchJob &job, size_t index, bool ok) {
-        {
-            std::lock_guard<std::mutex> lock(job.mtx);
-            if (ok) job.succeeded.push_back(static_cast<int>(index));
-            else job.failed.push_back(static_cast<int>(index));
-        }
+    void Governor::recordOutcome(BatchJob &job, const size_t index, ItemResult item) {
+        item.index = static_cast<int>(index);
+        job.items[index] = std::move(item);
         if (job.remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             {
                 std::lock_guard<std::mutex> lock(job.mtx);
@@ -573,14 +567,17 @@ namespace thunder {
     }
 
     /**
-     * Runs one task of a job and records its outcome.
+     * Runs one task of a job and stores its ItemResult. Every item ends with
+     * exactly one outcome: Ok, Failed (the task threw anything at all) or
+     * TimedOut.
      *
      * An ordinary per-item failure (corrupt image, parameters rejected by
-     * OpenCV) is data, not an engine-health event: it goes into the job's
-     * failed list for the plugin to read from ScriptResult and is never raised
-     * as a C-class error. Otherwise every bad image in a batch would look like
-     * a real thread-limit hit to anything listening on the error callback. Its
-     * only other visibility is an opt-in D-class note (ErrorCode::ItemFailed).
+     * OpenCV) is data, not an engine-health event: it goes into the item's
+     * status and error text for the plugin to read from ScriptResult and is
+     * never raised as a C-class error. Otherwise every bad image in a batch
+     * would look like a real thread-limit hit to anything listening on the
+     * error callback. Its only other visibility is an opt-in D-class note
+     * (ErrorCode::ItemFailed).
      *
      * With hang protection disabled the task runs inline. With it enabled the
      * task runs on a helper thread that is waited on for the resolved task
@@ -588,26 +585,48 @@ namespace thunder {
      * C-class errors while the engine keeps running:
      *  - ThreadLimitReached: no slot for a helper thread, so the task runs
      *    inline without preemption instead of being dropped.
-     *  - TaskTimeout: the task is recorded as failed and abandoned.
+     *  - TaskTimeout: the item is recorded as TimedOut and the task abandoned.
      */
     void Governor::runOneTask(const std::shared_ptr<BatchJob> &job, size_t index) {
         const ImageTask &task = job->tasks[index];
         const EngineConfig cfg = config();
+        const int itemIndex = static_cast<int>(index);
 
-        auto recordItemFailure = [&](const std::exception &e) {
-            if (cfg.enableDetailedLogging) {
-                raise(ErrorCode::ItemFailed, e.what());
+        auto describe = [](const std::exception_ptr &ep) -> std::string {
+            try {
+                std::rethrow_exception(ep);
+            } catch (const std::exception &e) {
+                return e.what();
+            } catch (...) {
+                return "unknown (non-std) exception";
             }
-            recordOutcome(*job, index, false);
+        };
+
+        auto recordSuccess = [&](const WrapperResult &r) {
+            recordOutcome(*job, index, makeSuccessItem(itemIndex, r));
+        };
+
+        auto recordFailure = [&](const ItemStatus status, std::string message) {
+            if (cfg.enableDetailedLogging && status == ItemStatus::Failed) {
+                raise(ErrorCode::ItemFailed, message);
+            }
+            ItemResult item;
+            item.index = itemIndex;
+            item.status = status;
+            item.error = std::move(message);
+            recordOutcome(*job, index, std::move(item));
         };
 
         auto runInline = [&]() {
+            std::optional<WrapperResult> result;
+            std::string error;
             try {
-                job->results[index] = task();
-                recordOutcome(*job, index, true);
-            } catch (const std::exception &e) {
-                recordItemFailure(e);
+                result = task();
+            } catch (...) {
+                error = describe(std::current_exception());
             }
+            if (result) recordSuccess(*result);
+            else recordFailure(ItemStatus::Failed, std::move(error));
         };
 
         if (!cfg.enableHangProtection) {
@@ -635,7 +654,8 @@ namespace thunder {
         const auto timeoutMs = resolveTaskTimeoutMs();
         if (future.wait_for(std::chrono::milliseconds(timeoutMs)) == std::future_status::timeout) {
             raise(ErrorCode::TaskTimeout);
-            recordOutcome(*job, index, false);
+            recordFailure(ItemStatus::TimedOut,
+                          "task exceeded the timeout of " + std::to_string(timeoutMs) + " ms");
             // A blocking OpenCV call cannot be interrupted, only abandoned.
             // The runner is detached and a reaper thread returns its thread
             // slot once, and if, the call eventually finishes. Until then the
@@ -650,12 +670,15 @@ namespace thunder {
 
         releaseThreadSlot();
         runner.join();
+        std::optional<WrapperResult> result;
+        std::string error;
         try {
-            job->results[index] = future.get();
-            recordOutcome(*job, index, true);
-        } catch (const std::exception &e) {
-            recordItemFailure(e);
+            result = future.get();
+        } catch (...) {
+            error = describe(std::current_exception());
         }
+        if (result) recordSuccess(*result);
+        else recordFailure(ItemStatus::Failed, std::move(error));
     }
 
     /**

@@ -16,6 +16,7 @@
 
 #include "thunder/error.hpp"
 #include "thunder/image.hpp"
+#include "thunder/script_result.hpp"
 #include "thunder/wrapper_result.hpp"
 
 namespace thunder {
@@ -59,12 +60,7 @@ struct ResultHandle {
     [[nodiscard]] bool valid() const noexcept { return id != 0; }
 };
 
-struct ScriptResult {
-    std::vector<Image> images;
-    std::vector<NamedData> data;
-    std::vector<int> succeeded;
-    std::vector<int> failed;
-};
+// ScriptResult / ItemResult live in thunder/script_result.hpp
 
 class Governor {
 public:
@@ -150,7 +146,7 @@ private:
     void watchdogLoop();
     void workerLoop();
     void runOneTask(const std::shared_ptr<BatchJob>& job, size_t index);
-    void recordOutcome(BatchJob& job, size_t index, bool ok);
+    void recordOutcome(BatchJob& job, size_t index, ItemResult item);
 
     // Splits `job`'s task list into as many equal-sized (±1) contiguous
     // chunks as there are worker threads (fewer if the job has fewer tasks
