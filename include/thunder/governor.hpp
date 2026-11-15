@@ -108,7 +108,7 @@ public:
     void setPulseCallback(PulseCallback cb, std::chrono::milliseconds interval);
 
     // --- Core metrics: always readable by both Vortex and Lua --------------------
-    [[nodiscard]] int32_t activeThreadCount() const noexcept { return threadsInUse_.load(std::memory_order_relaxed); }
+    [[nodiscard]] int32_t activeThreadCount() const noexcept { return threadsInUse_->load(std::memory_order_relaxed); }
     [[nodiscard]] size_t memoryLimitBytes() const noexcept { return resolvedMemoryLimitBytes_.load(std::memory_order_relaxed); }
     [[nodiscard]] size_t currentMemoryUsageBytes() const;
 
@@ -131,11 +131,13 @@ public:
     ResultHandle submitBatch(std::vector<ImageTask> perImageTasks);
 
     [[nodiscard]] bool isReady(ResultHandle handle) const;
+    // Blocks until the job is done. Repeatable: every call returns a fresh copy
+    // of the result, which stays stored until endRun() drops it.
     ScriptResult wait(ResultHandle handle);
 
     // Release trigger. Vortex calls this when it has finished reading the
     // results of a run. The engine then drops everything the run produced
-    // (every image in the registry, plus any job results nobody collected)
+    // (every image in the registry, plus every stored job result)
     // and returns to Ready, which also clears Degraded. Plugins stay loaded.
     // Throws std::logic_error while work is still in flight or if the engine
     // is Crashed (a crashed engine must be restarted, not reused).
@@ -171,6 +173,11 @@ private:
     // "sequential" part of the scheduler: nothing else ever sets
     // currentJob_.
     void advanceToNextJob();
+
+    // Finishes a job that never started: every item becomes Failed with
+    // `reason`, and the job is marked done so wait() returns. Must only be
+    // called for a job no worker has touched (i.e. one still in pendingJobs_).
+    void cancelJob(const std::shared_ptr<BatchJob>& job, const std::string& reason);
 
     void transitionTo(EngineState next) noexcept;
 
@@ -213,7 +220,10 @@ private:
     // decided once in initialize() and never grows) and for
     // engine.launch().
     std::atomic<int32_t> threadLimit_{0};
-    std::atomic<int32_t> threadsInUse_{0};
+    // Shared (not a plain atomic) because the reaper thread of an abandoned,
+    // timed-out task may outlive the Governor. It holds its own copy of this
+    // pointer and returns its slot there, so it never touches the Governor.
+    std::shared_ptr<std::atomic<int32_t>> threadsInUse_ = std::make_shared<std::atomic<int32_t>>(0);
 
     // Master-thread (Lua) liveness. Stored as a raw millisecond count since
     // steady_clock::time_point isn't trivially atomic on every platform.

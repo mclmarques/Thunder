@@ -150,7 +150,7 @@ namespace thunder {
         resolvedMemoryLimitBytes_.store(limit, std::memory_order_relaxed);
 
         threadLimit_.store(hwThreads, std::memory_order_relaxed);
-        threadsInUse_.store(0, std::memory_order_relaxed);
+        threadsInUse_ = std::make_shared<std::atomic<int32_t>>(0);  // fresh counter; see header
         shuttingDown_.store(false, std::memory_order_relaxed);
 
         pool_.reserve(static_cast<size_t>(poolSize));
@@ -212,12 +212,25 @@ namespace thunder {
     }
 
     /**
-     * Stops the watchdog and the worker pool and joins their threads. Workers
-     * finish the chunks already queued before exiting. Safe to call more than
-     * once.
+     * Stops the watchdog and the worker pool and joins their threads. Safe to
+     * call more than once.
+     *
+     * The job that is currently running finishes normally. Jobs that have not
+     * started yet are cancelled: each of their items fails with "engine shut
+     * down before the job started", so nobody blocks forever in wait(). Once
+     * this has been called, submitBatch() throws.
      */
     void Governor::shutdown() {
-        shuttingDown_.store(true, std::memory_order_release);
+        std::deque<std::shared_ptr<BatchJob>> notStarted;
+        {
+            std::lock_guard<std::mutex> lock(queueMutex_);
+            shuttingDown_.store(true, std::memory_order_release);
+            notStarted.swap(pendingJobs_);
+        }
+        for (const auto &job: notStarted) {
+            cancelJob(job, "engine shut down before the job started");
+        }
+
         queueCv_.notify_all();
         for (auto &t: pool_) {
             if (t.joinable()) t.join();
@@ -372,10 +385,10 @@ namespace thunder {
      *         ErrorCode::ThreadLimitReached; the requested work is not scheduled.
      */
     bool Governor::tryAcquireThreadSlot() noexcept {
-        int32_t inUse = threadsInUse_.load(std::memory_order_relaxed);
+        int32_t inUse = threadsInUse_->load(std::memory_order_relaxed);
         const int32_t limit = threadLimit_.load(std::memory_order_relaxed);
         while (inUse < limit) {
-            if (threadsInUse_.compare_exchange_weak(inUse, inUse + 1, std::memory_order_acq_rel)) {
+            if (threadsInUse_->compare_exchange_weak(inUse, inUse + 1, std::memory_order_acq_rel)) {
                 return true;
             }
         }
@@ -384,7 +397,7 @@ namespace thunder {
 
     /** Returns a slot obtained from tryAcquireThreadSlot(). */
     void Governor::releaseThreadSlot() noexcept {
-        threadsInUse_.fetch_sub(1, std::memory_order_acq_rel);
+        threadsInUse_->fetch_sub(1, std::memory_order_acq_rel);
     }
 
     /**
@@ -416,9 +429,21 @@ namespace thunder {
      * tasks, and chunk sizes differ by at most one. Each worker later runs one
      * whole chunk, so no per-image queue contention exists.
      *
-     * The caller must hold queueMutex_.
+     * Also latches the pending configuration into the active one, since this
+     * is when the job starts.
+     *
+     * The caller must hold queueMutex_ (lock order: queueMutex_, then configMutex_).
      */
     void Governor::dispatchChunksLocked(const std::shared_ptr<BatchJob> &job) {
+        // This is the moment a job starts, so this is where the pending
+        // configuration takes effect. Latching at submission instead would
+        // let a job waiting in pendingJobs_ change the config of the job
+        // that is running right now.
+        {
+            std::lock_guard<std::mutex> lock(configMutex_);
+            activeConfig_ = pendingConfig_;
+        }
+
         const size_t n = job->tasks.size();
         const size_t poolSize = pool_.size();
         const size_t chunkCount = std::max<size_t>(1, std::min(n, poolSize));
@@ -460,19 +485,15 @@ namespace thunder {
      * Jobs run strictly one after another: if a job is already running, this
      * one waits in pendingJobs_ (FIFO, currently unbounded). Only one job's
      * chunks are ever in the work queue. The pending configuration is latched
-     * into the active one, as in runScript().
+     * into the active one when the job starts, not when it is submitted.
      *
      * @throws std::invalid_argument if no tasks are given.
+     * @throws std::logic_error if the engine has been shut down.
      * @return Handle for isReady() and wait().
      */
     ResultHandle Governor::submitBatch(std::vector<ImageTask> perImageTasks) {
         if (perImageTasks.empty()) {
             throw std::invalid_argument("submitBatch(): no tasks given");
-        }
-
-        {
-            std::lock_guard<std::mutex> lock(configMutex_);
-            activeConfig_ = pendingConfig_;
         }
 
         auto job = std::make_shared<BatchJob>();
@@ -486,13 +507,18 @@ namespace thunder {
 
         uint64_t id;
         {
-            std::lock_guard<std::mutex> lock(jobsMutex_);
-            id = nextHandleId_++;
-            jobs_[id] = job;
-        }
-
-        {
             std::lock_guard<std::mutex> lock(queueMutex_);
+            // Checked under queueMutex_, the same lock shutdown() holds when it
+            // flips the flag and takes the pending jobs, so a job is either
+            // refused here or is seen (and cancelled) by shutdown().
+            if (shuttingDown_.load(std::memory_order_acquire)) {
+                throw std::logic_error("submitBatch(): the engine has been shut down");
+            }
+            {
+                std::lock_guard<std::mutex> jobsLock(jobsMutex_);  // order: queueMutex_, then jobsMutex_
+                id = nextHandleId_++;
+                jobs_[id] = job;
+            }
             if (currentJob_) {
                 pendingJobs_.push_back(job);
             } else {
@@ -505,9 +531,29 @@ namespace thunder {
     }
 
     /**
+     * Finishes a job that never started. Every item is marked Failed with the
+     * given reason and the job is marked done, so any wait() on it returns.
+     * No worker has touched such a job, so its items need no locking.
+     */
+    void Governor::cancelJob(const std::shared_ptr<BatchJob> &job, const std::string &reason) {
+        for (size_t i = 0; i < job->items.size(); ++i) {
+            ItemResult &item = job->items[i];
+            item.index = static_cast<int>(i);
+            item.status = ItemStatus::Failed;
+            item.error = reason;
+        }
+        job->remaining.store(0, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lock(job->mtx);
+            job->done.store(true, std::memory_order_release);
+        }
+        job->cv.notify_all();
+    }
+
+    /**
      * Non-blocking check of whether a submitted job has finished.
      *
-     * @throws std::out_of_range if the handle is unknown or already consumed by wait().
+     * @throws std::out_of_range if the handle is unknown (never issued, or dropped by endRun()).
      */
     bool Governor::isReady(ResultHandle handle) const {
         std::shared_ptr<BatchJob> job;
@@ -521,10 +567,12 @@ namespace thunder {
     }
 
     /**
-     * Blocks until the job finishes, then collects its ScriptResult and
-     * forgets the job, so a handle can be waited on only once.
+     * Blocks until the job finishes and returns its ScriptResult. Can be
+     * called any number of times, from any thread: every call returns its own
+     * copy. The job's result stays stored until endRun() drops it.
      *
-     * @throws std::out_of_range if the handle is unknown or already consumed.
+     * @throws std::out_of_range if the handle is unknown (never issued, or
+     *         dropped by endRun()).
      */
     ScriptResult Governor::wait(ResultHandle handle) {
         std::shared_ptr<BatchJob> job;
@@ -539,18 +587,17 @@ namespace thunder {
             job->cv.wait(lock, [&] { return job->done.load(std::memory_order_acquire); });
         }
 
+        // Once `done` is set nobody writes job->items any more, so any number
+        // of waiters may copy it at the same time without a lock.
         ScriptResult result;
-        result.items = std::move(job->items);
+        result.items = job->items;
         result.finalize();
-
-        std::lock_guard<std::mutex> lock(jobsMutex_);
-        jobs_.erase(handle.id);
         return result;
     }
 
     /**
      * Ends a run: Vortex is done with the results. Drops every image in the
-     * registry and every job result nobody collected, and returns the engine
+     * registry and every stored job result, and returns the engine
      * to Ready. Old ImageHandles and ResultHandles become invalid; plugins
      * stay loaded. Refuses while any work is in flight, since freeing images
      * under running tasks would fail them, and refuses on a Crashed engine,
@@ -578,20 +625,25 @@ namespace thunder {
 
     /**
      * Stores the outcome of one task. The call that accounts for the last
-     * outstanding task of a job marks it done, wakes its waiters and starts
-     * the next pending job. That is safe to do immediately: every worker
-     * holding a slice of the job has already stored its own outcomes.
+     * outstanding task of a job finishes the job: it first retires the job
+     * from the scheduler (and starts the next pending one), and only then
+     * marks it done and wakes its waiters. That order matters: a thread that
+     * returns from wait() or sees isReady() == true must find the engine
+     * already idle, otherwise an immediate endRun() could be refused while
+     * the finished job is still registered as current. Starting the next job
+     * first is safe, since every task of this job has already stored its
+     * outcome.
      */
     void Governor::recordOutcome(BatchJob &job, const size_t index, ItemResult item) {
         item.index = static_cast<int>(index);
         job.items[index] = std::move(item);
         if (job.remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            advanceToNextJob();
             {
                 std::lock_guard<std::mutex> lock(job.mtx);
                 job.done.store(true, std::memory_order_release);
             }
             job.cv.notify_all();
-            advanceToNextJob();
         }
     }
 
@@ -690,9 +742,12 @@ namespace thunder {
             // slot once, and if, the call eventually finishes. Until then the
             // slot stays occupied (the soft-hang caveat).
             runner.detach();
-            std::thread([this, fut = std::move(future)]() mutable {
+            // The reaper holds its own copy of the slot counter instead of
+            // `this`, so it stays valid even if the Governor is destroyed
+            // while the abandoned call is still running.
+            std::thread([slots = threadsInUse_, fut = std::move(future)]() mutable {
                 fut.wait();
-                releaseThreadSlot();
+                slots->fetch_sub(1, std::memory_order_acq_rel);
             }).detach();
             return;
         }
