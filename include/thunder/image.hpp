@@ -5,6 +5,8 @@
 
 namespace thunder {
 
+class ImageRegistry;  // defined in image_impl.hpp (engine-internal)
+
 // Opaque handle into ImageRegistry's slot table. generation == 0 is reserved
 // for "invalid" — a default-constructed ImageHandle is never valid.
 struct ImageHandle {
@@ -29,8 +31,12 @@ struct Roi {
 class Image {
 public:
     Image() = default;
-    Image(ImageHandle handle, int type, int channels, int rows, int cols, size_t step)
-        : handle_(handle), type_(type), channels_(channels), rows_(rows), cols_(cols), step_(step) {}
+    // `registry` is engine-internal and never exposed to scripts; it only
+    // lets clone() reach the pixels. Set by fromMat().
+    Image(ImageHandle handle, int type, int channels, int rows, int cols, size_t step,
+          ImageRegistry* registry = nullptr)
+        : handle_(handle), type_(type), channels_(channels), rows_(rows), cols_(cols), step_(step),
+          registry_(registry) {}
 
     const ImageHandle& handle() const { return handle_; }
 
@@ -40,9 +46,13 @@ public:
     int format() const { return type_; }  // OpenCV Mat type (e.g. CV_8UC3)
     size_t step() const { return step_; }
 
-    // Ad-hoc, script-controlled copy — distinct from the engine-managed
-    // original/images split (see Image Protection mode).
-    Image clone() const { return *this; }
+    // Full copy: duplicates the pixel data into a NEW registry slot and
+    // returns an Image for it (same metadata and ROI, new handle). The copy
+    // is independent: changing it does not change this image. Costs a full
+    // image of extra memory, so it is meant for plugin development, not for
+    // release plugins. Defined in image_impl.cpp. Throws std::logic_error if
+    // this Image is not bound to a registry (e.g. default-constructed).
+    Image clone() const;
 
     const std::optional<Roi>& roi() const { return roi_; }
     void setRoi(Roi roi) { roi_ = roi; }
@@ -56,6 +66,7 @@ private:
     int cols_ = 0;
     size_t step_ = 0;
     std::optional<Roi> roi_;
+    ImageRegistry* registry_ = nullptr;
 };
 
 }  // namespace thunder

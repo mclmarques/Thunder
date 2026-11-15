@@ -11,6 +11,7 @@
 #include <string_view>
 
 #include "thunder/error.hpp"
+#include "image_impl.hpp"  // endRun() releases the registry
 
 namespace thunder {
 
@@ -545,6 +546,34 @@ namespace thunder {
         std::lock_guard<std::mutex> lock(jobsMutex_);
         jobs_.erase(handle.id);
         return result;
+    }
+
+    /**
+     * Ends a run: Vortex is done with the results. Drops every image in the
+     * registry and every job result nobody collected, and returns the engine
+     * to Ready. Old ImageHandles and ResultHandles become invalid; plugins
+     * stay loaded. Refuses while any work is in flight, since freeing images
+     * under running tasks would fail them, and refuses on a Crashed engine,
+     * which only a restart can recover.
+     *
+     * @throws std::logic_error if work is in flight or the engine is Crashed.
+     */
+    void Governor::endRun() {
+        if (state() == EngineState::Crashed) {
+            throw std::logic_error("endRun(): engine is Crashed and must be restarted");
+        }
+        {
+            std::lock_guard<std::mutex> lock(queueMutex_);
+            if (scriptRunning_.load(std::memory_order_relaxed) || currentJob_ || !pendingJobs_.empty()) {
+                throw std::logic_error("endRun(): work is still in flight");
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(jobsMutex_);
+            jobs_.clear();
+        }
+        registry_.releaseAll();
+        transitionTo(EngineState::Ready);
     }
 
     /**

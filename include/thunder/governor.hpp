@@ -133,6 +133,14 @@ public:
     [[nodiscard]] bool isReady(ResultHandle handle) const;
     ScriptResult wait(ResultHandle handle);
 
+    // Release trigger. Vortex calls this when it has finished reading the
+    // results of a run. The engine then drops everything the run produced
+    // (every image in the registry, plus any job results nobody collected)
+    // and returns to Ready, which also clears Degraded. Plugins stay loaded.
+    // Throws std::logic_error while work is still in flight or if the engine
+    // is Crashed (a crashed engine must be restarted, not reused).
+    void endRun();
+
     // Not enforced yet — to be defined in the future
     [[nodiscard]] size_t maxQueueDepth() const noexcept { return maxQueueDepth_; }
     void setMaxQueueDepth(size_t depth) noexcept { maxQueueDepth_ = depth; }

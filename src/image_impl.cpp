@@ -36,11 +36,13 @@ namespace thunder {
             slot.mat = std::move(mat);
         }
 
-        uint32_t gen = ++slot.generation;
+        // The slot is free (or fresh), so nobody but us writes its state.
+        // New generation = previous + 1; 0 is reserved for invalid handles.
+        uint32_t gen = static_cast<uint32_t>(slot.state.load(std::memory_order_relaxed) >> 1) + 1;
         if (gen == 0) {
-            gen = ++slot.generation; // 0 is reserved for invalid handles
+            gen = 1;
         }
-        slot.alive.store(true, std::memory_order_release);
+        slot.state.store(packSlotState(gen, true), std::memory_order_release);
 
         return {slotIndex, gen};
     }
@@ -54,8 +56,8 @@ namespace thunder {
         }
 
         Slot& slot = slotAt(h.slot);
-        if (!slot.alive.load(std::memory_order_acquire) ||
-            slot.generation.load(std::memory_order_relaxed) != h.generation) {
+        const uint64_t live = packSlotState(h.generation, true);
+        if (!h.valid() || slot.state.load(std::memory_order_acquire) != live) {
             throw std::runtime_error("stale ImageHandle: slot was released and possibly reused");
         }
 
@@ -64,12 +66,11 @@ namespace thunder {
         // contended window stays tiny even under heavy read concurrency.
         std::shared_lock<std::shared_mutex> lock(slot.matMutex);
 
-        // Re-validate: alive/generation could have changed between the
-        // atomic check above and acquiring this lock (release() could have
-        // interleaved) — without this, a recycled slot could hand back the
-        // wrong image with no error.
-        if (!slot.alive.load(std::memory_order_acquire) ||
-            slot.generation.load(std::memory_order_relaxed) != h.generation) {
+        // Re-validate: the state could have changed between the check above
+        // and acquiring this lock (release() could have interleaved) —
+        // without this, a recycled slot could hand back the wrong image with
+        // no error.
+        if (slot.state.load(std::memory_order_acquire) != live) {
             throw std::runtime_error("stale ImageHandle: slot was released and possibly reused");
         }
 
@@ -85,29 +86,37 @@ namespace thunder {
         }
 
         Slot& slot = slotAt(h.slot);
-        if (!slot.alive.load(std::memory_order_acquire) ||
-            slot.generation.load(std::memory_order_relaxed) != h.generation) {
+        const uint64_t live = packSlotState(h.generation, true);
+        if (!h.valid() || slot.state.load(std::memory_order_acquire) != live) {
             throw std::runtime_error("stale ImageHandle: slot was released and possibly reused");
         }
 
         // Exclusive lock: waits for any in-flight reads' (brief) header
         // copy to finish, then blocks new reads until the swap completes.
         std::unique_lock<std::shared_mutex> lock(slot.matMutex);
+        if (slot.state.load(std::memory_order_acquire) != live) {
+            throw std::runtime_error("stale ImageHandle: slot was released and possibly reused");
+        }
         slot.mat = std::move(mat);
     }
 
-    void ImageRegistry::release(const ImageHandle& h) {
+    bool ImageRegistry::tryRelease(const ImageHandle& h) {
         {
             std::lock_guard<std::mutex> lock(structuralMutex_);
             if (h.slot >= slotCount_) {
-                return;
+                return false;
             }
         }
 
         Slot& slot = slotAt(h.slot);
-        if (!slot.alive.load(std::memory_order_acquire) ||
-            slot.generation.load(std::memory_order_relaxed) != h.generation) {
-            return;
+        // The claim: exactly one caller can turn this exact (generation,
+        // alive) word into (generation, dead); every other caller, and any
+        // stale handle whose slot was already reused, fails the exchange.
+        uint64_t expected = packSlotState(h.generation, true);
+        if (!h.valid() ||
+            !slot.state.compare_exchange_strong(expected, packSlotState(h.generation, false),
+                                                std::memory_order_acq_rel)) {
+            return false;
         }
 
         {
@@ -115,12 +124,38 @@ namespace thunder {
             slot.mat = cv::Mat();
         }
 
-        slot.alive.store(false, std::memory_order_release);
-
         {
+            // Only after the Mat is cleared may the slot be reused.
             std::lock_guard<std::mutex> lock(structuralMutex_);
             freeList_.push_back(h.slot);
         }
+
+        return true;
+    }
+
+    void ImageRegistry::release(const ImageHandle& h) {
+        tryRelease(h);
+    }
+
+    size_t ImageRegistry::releaseAll() {
+        size_t slotCount;
+        {
+            std::lock_guard<std::mutex> lock(structuralMutex_);
+            slotCount = slotCount_;
+        }
+        size_t freed = 0;
+        for (uint32_t i = 0; i < slotCount; ++i) {
+            const uint64_t state = slotAt(i).state.load(std::memory_order_acquire);
+            if ((state & 1u) == 0) {
+                continue;  // already free
+            }
+            // Same claim as release(): if another thread frees this slot
+            // first, tryRelease() fails and the image is simply not counted.
+            if (tryRelease(ImageHandle{i, static_cast<uint32_t>(state >> 1)})) {
+                ++freed;
+            }
+        }
+        return freed;
     }
 
     cv::Mat toMat(const Image& img, const ImageRegistry& reg) {
@@ -146,7 +181,22 @@ namespace thunder {
         } else {
             handle = reg.create(std::move(mat));
         }
-        return {handle, type, channels, rows, cols, step};
+        return {handle, type, channels, rows, cols, step, &reg};
+    }
+
+    Image Image::clone() const {
+        if (registry_ == nullptr) {
+            throw std::logic_error("Image::clone(): image is not bound to a registry");
+        }
+        // Full copy of the backing pixels (the ROI is not applied: the copy
+        // keeps the same ROI as this image). cv::Mat::clone() allocates new,
+        // contiguous memory, so the copy's row step can differ from ours.
+        cv::Mat copy = registry_->resolve(handle_).clone();
+        const size_t newStep = copy.step[0];
+        Image result(*this);
+        result.handle_ = registry_->create(std::move(copy));
+        result.step_ = newStep;
+        return result;
     }
 
     std::vector<cv::Mat> toMatVector(const std::vector<Image>& imgs, const ImageRegistry& reg) {
