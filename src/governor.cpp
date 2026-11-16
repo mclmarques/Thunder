@@ -227,6 +227,13 @@ namespace thunder {
             shuttingDown_.store(true, std::memory_order_release);
             notStarted.swap(pendingJobs_);
         }
+        {
+            // Wake the watchdog out of its (possibly long) sleep. Taking its
+            // mutex between setting the flag and notifying rules out a lost
+            // wake-up.
+            std::lock_guard<std::mutex> lock(watchdogMutex_);
+        }
+        watchdogCv_.notify_all();
         for (const auto &job: notStarted) {
             cancelJob(job, "engine shut down before the job started");
         }
@@ -277,9 +284,18 @@ namespace thunder {
      * stream of pulses to detect a crashed or frozen engine.
      */
     void Governor::setPulseCallback(PulseCallback cb, std::chrono::milliseconds interval) {
-        std::lock_guard<std::mutex> lock(callbackMutex_);
-        pulseCallback_ = std::move(cb);
-        pulseInterval_ = interval;
+        {
+            std::lock_guard<std::mutex> lock(callbackMutex_);
+            pulseCallback_ = std::move(cb);
+            pulseInterval_ = interval;
+        }
+        // The watchdog may be in the middle of a long sleep planned with the
+        // old interval; make it re-plan now.
+        {
+            std::lock_guard<std::mutex> lock(watchdogMutex_);
+            watchdogRefresh_.store(true, std::memory_order_release);
+        }
+        watchdogCv_.notify_all();
     }
 
     /** Publishes a new engine state. */
@@ -370,7 +386,7 @@ namespace thunder {
     }
 
     /** Marks the script's master thread as alive right now. Called by the script runner. */
-    void Governor::recordScriptHeartbeat() noexcept {
+    void Governor::recordScriptHeartbeat() const noexcept {
         using namespace std::chrono;
         lastMasterPulseMs_.store(
             duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count(),
@@ -492,6 +508,7 @@ namespace thunder {
      * @return Handle for isReady() and wait().
      */
     ResultHandle Governor::submitBatch(std::vector<ImageTask> perImageTasks) {
+        recordScriptHeartbeat();
         if (perImageTasks.empty()) {
             throw std::invalid_argument("submitBatch(): no tasks given");
         }
@@ -556,6 +573,7 @@ namespace thunder {
      * @throws std::out_of_range if the handle is unknown (never issued, or dropped by endRun()).
      */
     bool Governor::isReady(ResultHandle handle) const {
+        recordScriptHeartbeat();  // a polling script is alive
         std::shared_ptr<BatchJob> job;
         {
             std::lock_guard<std::mutex> lock(jobsMutex_);
@@ -583,8 +601,16 @@ namespace thunder {
             job = it->second;
         }
         {
+            // Wait in slices and record a heartbeat on each, so a long but
+            // healthy batch is never mistaken for a hung script. The slice
+            // only bounds how often we wake to pulse: completion still wakes
+            // this thread immediately.
             std::unique_lock<std::mutex> lock(job->mtx);
-            job->cv.wait(lock, [&] { return job->done.load(std::memory_order_acquire); });
+            while (!job->done.load(std::memory_order_acquire)) {
+                recordScriptHeartbeat();
+                job->cv.wait_for(lock, timing::kWaitHeartbeatSlice,
+                                 [&] { return job->done.load(std::memory_order_acquire); });
+            }
         }
 
         // Once `done` is set nobody writes job->items any more, so any number
@@ -793,45 +819,62 @@ namespace thunder {
     }
 
     /**
-     * Body of the watchdog thread; wakes every 100 ms and does two things:
+     * Body of the watchdog thread. It sleeps until the next thing that needs
+     * doing (at most timing::kWatchdogTick, or sooner if Vortex asked for a
+     * shorter pulse interval), wakes immediately on shutdown, and then does
+     * two things:
      *  - While a script is running with hang protection on, checks the master
-     *    thread's last heartbeat. A missed deadline raises
-     *    ErrorCode::MasterPulseMissed (B-class): the script is considered
-     *    killed and the engine returns to Ready without a restart. No
-     *    dedicated timeout setting exists yet, so the deadline is four times
-     *    the resolved task timeout, as a placeholder until it gets its own
-     *    parameter.
+     *    thread's last heartbeat. If it is older than
+     *    timing::kMasterPulseDeadline, raises ErrorCode::MasterPulseMissed
+     *    (B-class): the script is considered killed and the engine returns to
+     *    Ready without a restart.
      *  - Sends the pulse callback to Vortex once per configured interval.
+     *    The interval cannot be finer than what the watchdog wakes for, which
+     *    is why it wakes at least that often while a callback is set.
      */
     void Governor::watchdogLoop() {
         using namespace std::chrono;
         auto lastPulseSent = steady_clock::now();
 
-        while (!shuttingDown_.load(std::memory_order_acquire)) {
-            std::this_thread::sleep_for(milliseconds(100));
+        while (true) {
+            milliseconds sleepFor = timing::kWatchdogTick;
+            {
+                std::lock_guard<std::mutex> lock(callbackMutex_);
+                if (pulseCallback_ && pulseInterval_ < sleepFor) {
+                    sleepFor = std::max(pulseInterval_, milliseconds(1));
+                }
+            }
+            {
+                std::unique_lock<std::mutex> lock(watchdogMutex_);
+                watchdogCv_.wait_for(lock, sleepFor, [&] {
+                    return shuttingDown_.load(std::memory_order_acquire) ||
+                           watchdogRefresh_.exchange(false, std::memory_order_acq_rel);
+                });
+            }
+            if (shuttingDown_.load(std::memory_order_acquire)) {
+                break;
+            }
 
             if (scriptRunning_.load(std::memory_order_relaxed) && config().enableHangProtection) {
                 const auto nowMs = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
                 const auto lastMs = lastMasterPulseMs_.load(std::memory_order_relaxed);
-                const int64_t masterTimeoutMs = static_cast<int64_t>(resolveTaskTimeoutMs()) * 4;
-                if (lastMs != 0 && (nowMs - lastMs) > masterTimeoutMs) {
+                if (lastMs != 0 && (nowMs - lastMs) > timing::kMasterPulseDeadline.count()) {
                     scriptRunning_.store(false, std::memory_order_relaxed);
                     raise(ErrorCode::MasterPulseMissed);
                 }
             }
 
             PulseCallback cb;
-            std::chrono::milliseconds interval{};
+            milliseconds interval{};
             {
                 std::lock_guard<std::mutex> lock(callbackMutex_);
                 cb = pulseCallback_;
                 interval = pulseInterval_;
             }
             if (cb && (steady_clock::now() - lastPulseSent) >= interval) {
-                cb(state());
                 lastPulseSent = steady_clock::now();
+                cb(state());
             }
         }
     }
-
 } // namespace thunder

@@ -13,7 +13,7 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
-
+#include "thunder/engine_timing.hpp"
 #include "thunder/error.hpp"
 #include "thunder/image.hpp"
 #include "thunder/script_result.hpp"
@@ -116,7 +116,11 @@ public:
     [[nodiscard]] std::optional<double> averageProcessingSpeedMs() const;
 
 
-    void recordScriptHeartbeat() noexcept;
+    // Marks the script's master thread as alive. Recorded automatically by
+    // submitBatch(), isReady() and wait() (at least every
+    // timing::kWaitHeartbeatSlice while blocked), so a script only needs to
+    // call this itself if it runs long stretches without touching the engine.
+    void recordScriptHeartbeat() const noexcept;
 
 
     [[nodiscard]] bool tryAcquireThreadSlot() noexcept;
@@ -210,7 +214,7 @@ private:
     mutable std::mutex callbackMutex_;
     ErrorCallback errorCallback_;
     PulseCallback pulseCallback_;
-    std::chrono::milliseconds pulseInterval_{1000};
+    std::chrono::milliseconds pulseInterval_{timing::kVortexPulseInterval};
 
     // See setPluginTaskTimeoutOverride(). -1 == unset.
     std::atomic<int64_t> pluginTaskTimeoutOverrideMs_{-1};
@@ -227,7 +231,7 @@ private:
 
     // Master-thread (Lua) liveness. Stored as a raw millisecond count since
     // steady_clock::time_point isn't trivially atomic on every platform.
-    std::atomic<int64_t> lastMasterPulseMs_{0};
+    mutable std::atomic<int64_t> lastMasterPulseMs_{0};  // mutable: recording a pulse is not a state change
     std::atomic<bool> scriptRunning_{false};
 
     std::atomic<size_t> resolvedMemoryLimitBytes_{0};
@@ -247,6 +251,13 @@ private:
     std::vector<std::thread> pool_;
     std::thread watchdog_;
     std::atomic<bool> shuttingDown_{false};
+
+    // The watchdog sleeps on watchdogCv_ instead of a fixed sleep, so
+    // shutdown() and setPulseCallback() can wake it at once however long its
+    // tick is. watchdogRefresh_ tells it to re-read its settings.
+    std::mutex watchdogMutex_;
+    std::condition_variable watchdogCv_;
+    std::atomic<bool> watchdogRefresh_{false};
 
     mutable std::mutex jobsMutex_;
     std::unordered_map<uint64_t, std::shared_ptr<BatchJob>> jobs_;
