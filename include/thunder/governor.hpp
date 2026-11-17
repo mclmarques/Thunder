@@ -13,6 +13,7 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+
 #include "thunder/engine_timing.hpp"
 #include "thunder/error.hpp"
 #include "thunder/image.hpp"
@@ -108,7 +109,7 @@ public:
     void setPulseCallback(PulseCallback cb, std::chrono::milliseconds interval);
 
     // --- Core metrics: always readable by both Vortex and Lua --------------------
-    [[nodiscard]] int32_t activeThreadCount() const noexcept { return threadsInUse_->load(std::memory_order_relaxed); }
+    [[nodiscard]] int32_t activeThreadCount() const noexcept { return busyWorkers_.load(std::memory_order_relaxed); }
     [[nodiscard]] size_t memoryLimitBytes() const noexcept { return resolvedMemoryLimitBytes_.load(std::memory_order_relaxed); }
     [[nodiscard]] size_t currentMemoryUsageBytes() const;
 
@@ -157,9 +158,32 @@ public:
     void setPluginTaskTimeoutOverride(std::optional<uint32_t> ms) noexcept;
 
 private:
+    // Per-worker bookkeeping shared with the watchdog; defined in governor.cpp.
+    struct Worker;
+
     void watchdogLoop();
-    void workerLoop();
-    void runOneTask(const std::shared_ptr<BatchJob>& job, size_t index);
+    void workerLoop(std::shared_ptr<Worker> self);
+
+    // Runs one task on the calling worker thread and stores its ItemResult.
+    // Returns false if the watchdog abandoned this worker while the task ran;
+    // the worker must then exit without touching the Governor.
+    bool runOneTask(const std::shared_ptr<Worker>& worker, const std::shared_ptr<BatchJob>& job,
+                    size_t index, size_t chunkEnd);
+
+    // Starts one pool worker. Caller must hold workersMutex_.
+    std::shared_ptr<Worker> spawnWorkerLocked();
+
+    // --- hang protection (see the "Task timeouts" notes in governor.cpp) ---
+    // A worker calls this after publishing a task deadline; it wakes the
+    // watchdog only if the deadline is earlier than the watchdog planned for.
+    void announceDeadline(std::chrono::steady_clock::time_point deadline);
+    // Earliest deadline of any running task (time_point::max() if none).
+    [[nodiscard]] std::chrono::steady_clock::time_point earliestDeadline();
+    // Abandons every worker whose task passed its deadline.
+    void abandonExpiredWorkers(std::chrono::steady_clock::time_point now);
+    // Fails all queued work when no worker thread is left to run it.
+    void failStrandedWork();
+
     void recordOutcome(BatchJob& job, size_t index, ItemResult item);
 
     // Splits `job`'s task list into as many equal-sized (±1) contiguous
@@ -219,14 +243,16 @@ private:
     // See setPluginTaskTimeoutOverride(). -1 == unset.
     std::atomic<int64_t> pluginTaskTimeoutOverrideMs_{-1};
 
-    // Thread accounting for the timeout-preemption helper threads spawned
-    // in runOneTask() (not the worker pool itself, which is a fixed size
-    // decided once in initialize() and never grows) and for
-    // engine.launch().
+    // Thread accounting. threadLimit_ (the machine's hardware thread count)
+    // bounds the threads that live OUTSIDE the worker pool: workers abandoned
+    // after a timeout, and later the threads of engine.launch(). Each such
+    // thread holds one slot of threadsInUse_ until it finishes. The pool
+    // itself is not counted. When no slot is free, a stuck worker is not
+    // replaced (ErrorCode::ThreadLimitReached) and the pool shrinks.
     std::atomic<int32_t> threadLimit_{0};
-    // Shared (not a plain atomic) because the reaper thread of an abandoned,
-    // timed-out task may outlive the Governor. It holds its own copy of this
-    // pointer and returns its slot there, so it never touches the Governor.
+    // Shared (not a plain atomic) because an abandoned worker may outlive the
+    // Governor. It holds its own copy of this pointer and returns its slot
+    // there, so it never touches the Governor.
     std::shared_ptr<std::atomic<int32_t>> threadsInUse_ = std::make_shared<std::atomic<int32_t>>(0);
 
     // Master-thread (Lua) liveness. Stored as a raw millisecond count since
@@ -248,9 +274,19 @@ private:
     std::condition_variable queueCv_;
     size_t maxQueueDepth_ = 256;  // not enforced yet
 
-    std::vector<std::thread> pool_;
+    // The worker pool. Workers abandoned after a timeout are removed from this
+    // list and detached. liveWorkers_ counts the workers that still pull work
+    // (the pool minus abandoned ones that were not replaced); shutdown() waits
+    // for it to reach zero. busyWorkers_ counts workers inside a task right now.
+    std::mutex workersMutex_;
+    std::condition_variable workersCv_;
+    std::vector<std::shared_ptr<Worker>> workers_;   // guarded by workersMutex_
+    std::atomic<int32_t> liveWorkers_{0};
+    std::atomic<int32_t> busyWorkers_{0};
+
     std::thread watchdog_;
     std::atomic<bool> shuttingDown_{false};
+    std::atomic<bool> watchdogStop_{false};
 
     // The watchdog sleeps on watchdogCv_ instead of a fixed sleep, so
     // shutdown() and setPulseCallback() can wake it at once however long its
@@ -258,6 +294,8 @@ private:
     std::mutex watchdogMutex_;
     std::condition_variable watchdogCv_;
     std::atomic<bool> watchdogRefresh_{false};
+    // The instant the watchdog planned to wake next; guarded by watchdogMutex_.
+    std::chrono::steady_clock::time_point plannedWake_ = std::chrono::steady_clock::time_point::max();
 
     mutable std::mutex jobsMutex_;
     std::unordered_map<uint64_t, std::shared_ptr<BatchJob>> jobs_;

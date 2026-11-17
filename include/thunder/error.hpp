@@ -46,7 +46,7 @@ namespace thunder {
         /** The script's master thread stopped sending heartbeats and was presumed hung. */
         MasterPulseMissed = 2001,
 
-        /** A task could not get a thread slot and ran without hang protection. */
+        /** A stuck worker could not be replaced because the thread limit was reached; the pool shrank. */
         ThreadLimitReached = 3001,
         /** A task exceeded the resolved task timeout and was abandoned. */
         TaskTimeout = 3002,

@@ -58,6 +58,55 @@ namespace thunder {
         std::condition_variable cv;
     };
 
+    /**
+     * Everything the watchdog needs to know about one pool worker, and the
+     * handshake that decides who records the outcome of a task.
+     *
+     * Task timeouts. A worker runs its tasks directly on its own thread. Just
+     * before each task it publishes (under `m`) which task it is running and
+     * the deadline; the watchdog sleeps until the earliest such deadline. If
+     * a deadline passes while the worker is still in the task, the watchdog
+     * flips `phase` Running -> Abandoned under `m`, records the item as
+     * TimedOut, puts the rest of the worker's chunk back on the queue and
+     * starts a replacement worker. When the task finally returns, the worker
+     * takes `m` again: if the phase is still Running it records the outcome
+     * itself, otherwise it was abandoned and it must exit without touching the
+     * Governor. Both sides decide under `m`, so exactly one of them records
+     * each item.
+     *
+     * Everything except `thread` is guarded by `m`. `thread` is touched only
+     * under Governor::workersMutex_ (join or detach, never both).
+     */
+    struct Governor::Worker {
+        enum class Phase { Idle, Running, Abandoned };
+
+        std::thread thread;
+        std::mutex m;
+        Phase phase = Phase::Idle;
+        std::shared_ptr<BatchJob> job;  // the task being run
+        size_t index = 0;
+        size_t chunkEnd = 0;            // end (exclusive) of the chunk `index` belongs to
+        std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
+        uint32_t timeoutMs = 0;
+        bool holdsSlot = false;         // the abandoned thread holds a thread-limit slot
+        // Own copy of the slot counter, so an abandoned worker can give its
+        // slot back without any access to the (possibly destroyed) Governor.
+        std::shared_ptr<std::atomic<int32_t>> slots;
+    };
+
+    namespace {
+        /** Text of the exception held by `ep`, for the item's error field. */
+        std::string describeException(const std::exception_ptr &ep) {
+            try {
+                std::rethrow_exception(ep);
+            } catch (const std::exception &e) {
+                return e.what();
+            } catch (...) {
+                return "unknown (non-std) exception";
+            }
+        }
+    } // namespace
+
     /** Creates a governor bound to an image registry. Call initialize() before use. */
     Governor::Governor(ImageRegistry &registry) : registry_(registry) {
     }
@@ -153,9 +202,17 @@ namespace thunder {
         threadsInUse_ = std::make_shared<std::atomic<int32_t>>(0);  // fresh counter; see header
         shuttingDown_.store(false, std::memory_order_relaxed);
 
-        pool_.reserve(static_cast<size_t>(poolSize));
-        for (int32_t i = 0; i < poolSize; ++i) {
-            pool_.emplace_back(&Governor::workerLoop, this);
+        watchdogStop_.store(false, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lock(watchdogMutex_);
+            plannedWake_ = std::chrono::steady_clock::time_point::max();
+        }
+        {
+            std::lock_guard<std::mutex> lock(workersMutex_);
+            workers_.reserve(static_cast<size_t>(poolSize));
+            for (int32_t i = 0; i < poolSize; ++i) {
+                spawnWorkerLocked();
+            }
         }
         watchdog_ = std::thread(&Governor::watchdogLoop, this);
 
@@ -212,13 +269,20 @@ namespace thunder {
     }
 
     /**
-     * Stops the watchdog and the worker pool and joins their threads. Safe to
+     * Stops the worker pool and the watchdog and joins their threads. Safe to
      * call more than once.
      *
      * The job that is currently running finishes normally. Jobs that have not
      * started yet are cancelled: each of their items fails with "engine shut
      * down before the job started", so nobody blocks forever in wait(). Once
      * this has been called, submitBatch() throws.
+     *
+     * The watchdog keeps running until the workers are gone, so a task that
+     * is stuck at shutdown time is still abandoned at its deadline instead of
+     * blocking shutdown forever. (With hang protection disabled there are no
+     * deadlines, and a stuck task blocks shutdown, as it always did.)
+     * Workers that were already abandoned are not waited for; they finish on
+     * their own and never touch the Governor again.
      */
     void Governor::shutdown() {
         std::deque<std::shared_ptr<BatchJob>> notStarted;
@@ -227,22 +291,28 @@ namespace thunder {
             shuttingDown_.store(true, std::memory_order_release);
             notStarted.swap(pendingJobs_);
         }
-        {
-            // Wake the watchdog out of its (possibly long) sleep. Taking its
-            // mutex between setting the flag and notifying rules out a lost
-            // wake-up.
-            std::lock_guard<std::mutex> lock(watchdogMutex_);
-        }
-        watchdogCv_.notify_all();
         for (const auto &job: notStarted) {
             cancelJob(job, "engine shut down before the job started");
         }
-
         queueCv_.notify_all();
-        for (auto &t: pool_) {
-            if (t.joinable()) t.join();
+
+        std::vector<std::shared_ptr<Worker> > toJoin;
+        {
+            std::unique_lock<std::mutex> lock(workersMutex_);
+            workersCv_.wait(lock, [this] { return liveWorkers_.load(std::memory_order_acquire) == 0; });
+            toJoin.swap(workers_);
         }
-        pool_.clear();
+        for (const auto &worker: toJoin) {
+            if (worker->thread.joinable()) worker->thread.join();
+        }
+
+        {
+            // Taking the mutex between setting the flag and notifying rules
+            // out a lost wake-up of the watchdog.
+            std::lock_guard<std::mutex> lock(watchdogMutex_);
+            watchdogStop_.store(true, std::memory_order_release);
+        }
+        watchdogCv_.notify_all();
         if (watchdog_.joinable()) watchdog_.join();
     }
 
@@ -396,6 +466,9 @@ namespace thunder {
     /**
      * Tries to reserve one slot under the engine's thread limit.
      *
+     * Slots are held by threads that live outside the worker pool: workers
+     * abandoned after a timeout, and later the threads of engine.launch().
+     *
      * @return true if a slot was reserved (release it with releaseThreadSlot()),
      *         false if the limit is reached. The caller reports that case as
      *         ErrorCode::ThreadLimitReached; the requested work is not scheduled.
@@ -461,7 +534,9 @@ namespace thunder {
         }
 
         const size_t n = job->tasks.size();
-        const size_t poolSize = pool_.size();
+        // One chunk per live worker (at least one, so a job is never dropped here;
+        // if no worker is left at all, submitBatch() fails the queued work).
+        const size_t poolSize = static_cast<size_t>(std::max<int32_t>(1, liveWorkers_.load(std::memory_order_acquire)));
         const size_t chunkCount = std::max<size_t>(1, std::min(n, poolSize));
         const size_t base = n / chunkCount;
         const size_t remainder = n % chunkCount; // the first `remainder` chunks get one extra task
@@ -544,6 +619,9 @@ namespace thunder {
             }
         }
         queueCv_.notify_all();
+        if (liveWorkers_.load(std::memory_order_acquire) == 0) {
+            failStrandedWork();  // no worker thread exists (or is left) to run this job
+        }
         return ResultHandle{id};
     }
 
@@ -674,9 +752,9 @@ namespace thunder {
     }
 
     /**
-     * Runs one task of a job and stores its ItemResult. Every item ends with
-     * exactly one outcome: Ok, Failed (the task threw anything at all) or
-     * TimedOut.
+     * Runs one task of a job on the calling worker thread and stores its
+     * ItemResult. Every item ends with exactly one outcome: Ok, Failed (the
+     * task threw anything at all) or TimedOut.
      *
      * An ordinary per-item failure (corrupt image, parameters rejected by
      * OpenCV) is data, not an engine-health event: it goes into the item's
@@ -686,109 +764,101 @@ namespace thunder {
      * error callback. Its only other visibility is an opt-in D-class note
      * (ErrorCode::ItemFailed).
      *
-     * With hang protection disabled the task runs inline. With it enabled the
-     * task runs on a helper thread that is waited on for the resolved task
-     * timeout. Two engine-level constraints can be hit, both reported as
-     * C-class errors while the engine keeps running:
-     *  - ThreadLimitReached: no slot for a helper thread, so the task runs
-     *    inline without preemption instead of being dropped.
-     *  - TaskTimeout: the item is recorded as TimedOut and the task abandoned.
+     * With hang protection on, the task has a deadline that the watchdog
+     * enforces (see Worker). With it off, the task simply runs to completion.
+     *
+     * @return false if the watchdog abandoned this worker while the task was
+     *         running. The watchdog has already recorded the item as TimedOut,
+     *         so the result is discarded and the caller must exit immediately
+     *         without touching the Governor, which may be gone by now.
      */
-    void Governor::runOneTask(const std::shared_ptr<BatchJob> &job, size_t index) {
+    bool Governor::runOneTask(const std::shared_ptr<Worker> &worker, const std::shared_ptr<BatchJob> &job,
+                              const size_t index, const size_t chunkEnd) {
+        using Clock = std::chrono::steady_clock;
         const ImageTask &task = job->tasks[index];
         const EngineConfig cfg = config();
         const int itemIndex = static_cast<int>(index);
 
-        auto describe = [](const std::exception_ptr &ep) -> std::string {
-            try {
-                std::rethrow_exception(ep);
-            } catch (const std::exception &e) {
-                return e.what();
-            } catch (...) {
-                return "unknown (non-std) exception";
-            }
-        };
-
-        auto recordSuccess = [&](const WrapperResult &r) {
-            recordOutcome(*job, index, makeSuccessItem(itemIndex, r));
-        };
-
-        auto recordFailure = [&](const ItemStatus status, std::string message) {
-            if (cfg.enableDetailedLogging && status == ItemStatus::Failed) {
-                raise(ErrorCode::ItemFailed, message);
-            }
-            ItemResult item;
-            item.index = itemIndex;
-            item.status = status;
-            item.error = std::move(message);
-            recordOutcome(*job, index, std::move(item));
-        };
-
-        auto runInline = [&]() {
-            std::optional<WrapperResult> result;
-            std::string error;
-            try {
-                result = task();
-            } catch (...) {
-                error = describe(std::current_exception());
-            }
-            if (result) recordSuccess(*result);
-            else recordFailure(ItemStatus::Failed, std::move(error));
-        };
-
-        if (!cfg.enableHangProtection) {
-            runInline();
-            return;
+        const bool watched = cfg.enableHangProtection;
+        uint32_t timeoutMs = 0;
+        Clock::time_point deadline = Clock::time_point::max();
+        if (watched) {
+            timeoutMs = resolveTaskTimeoutMs();
+            deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
         }
 
-        if (!tryAcquireThreadSlot()) {
-            raise(ErrorCode::ThreadLimitReached);
-            runInline();
-            return;
+        {
+            std::lock_guard<std::mutex> lock(worker->m);
+            worker->phase = Worker::Phase::Running;
+            worker->job = job;
+            worker->index = index;
+            worker->chunkEnd = chunkEnd;
+            worker->deadline = deadline;
+            worker->timeoutMs = timeoutMs;
+            // Counted inside the lock so the watchdog's matching decrement
+            // (also under this lock) can never run before this increment.
+            busyWorkers_.fetch_add(1, std::memory_order_relaxed);
         }
+        if (watched) announceDeadline(deadline);
 
-        auto promise = std::make_shared<std::promise<WrapperResult> >();
-        std::future<WrapperResult> future = promise->get_future();
-        std::thread runner([task, promise]() {
-            try {
-                promise->set_value(task());
-            } catch (...) {
-                try { promise->set_exception(std::current_exception()); } catch (...) {
-                }
-            }
-        });
-
-        const auto timeoutMs = resolveTaskTimeoutMs();
-        if (future.wait_for(std::chrono::milliseconds(timeoutMs)) == std::future_status::timeout) {
-            raise(ErrorCode::TaskTimeout);
-            recordFailure(ItemStatus::TimedOut,
-                          "task exceeded the timeout of " + std::to_string(timeoutMs) + " ms");
-            // A blocking OpenCV call cannot be interrupted, only abandoned.
-            // The runner is detached and a reaper thread returns its thread
-            // slot once, and if, the call eventually finishes. Until then the
-            // slot stays occupied (the soft-hang caveat).
-            runner.detach();
-            // The reaper holds its own copy of the slot counter instead of
-            // `this`, so it stays valid even if the Governor is destroyed
-            // while the abandoned call is still running.
-            std::thread([slots = threadsInUse_, fut = std::move(future)]() mutable {
-                fut.wait();
-                slots->fetch_sub(1, std::memory_order_acq_rel);
-            }).detach();
-            return;
-        }
-
-        releaseThreadSlot();
-        runner.join();
         std::optional<WrapperResult> result;
         std::string error;
         try {
-            result = future.get();
+            result = task();
         } catch (...) {
-            error = describe(std::current_exception());
+            error = describeException(std::current_exception());
         }
-        if (result) recordSuccess(*result);
-        else recordFailure(ItemStatus::Failed, std::move(error));
+
+        {
+            std::lock_guard<std::mutex> lock(worker->m);
+            if (worker->phase != Worker::Phase::Running) {
+                // Abandoned: the item is already recorded as TimedOut and the
+                // pool has moved on. Give back the thread-limit slot reserved
+                // for this thread, using our own copy of the counter, and do
+                // nothing else.
+                if (worker->holdsSlot) worker->slots->fetch_sub(1, std::memory_order_acq_rel);
+                return false;
+            }
+            worker->phase = Worker::Phase::Idle;
+            worker->job.reset();
+            worker->deadline = Clock::time_point::max();
+        }
+        busyWorkers_.fetch_sub(1, std::memory_order_relaxed);
+
+        if (result) {
+            recordOutcome(*job, index, makeSuccessItem(itemIndex, *result));
+        } else {
+            if (cfg.enableDetailedLogging) {
+                raise(ErrorCode::ItemFailed, error);
+            }
+            ItemResult item;
+            item.index = itemIndex;
+            item.status = ItemStatus::Failed;
+            item.error = std::move(error);
+            recordOutcome(*job, index, std::move(item));
+        }
+        return true;
+    }
+
+    /**
+     * Starts one pool worker and registers it. The live count is raised before
+     * the thread exists, so shutdown() can never observe a transient zero.
+     * Caller must hold workersMutex_.
+     *
+     * @throws std::system_error if the thread cannot be created.
+     */
+    std::shared_ptr<Governor::Worker> Governor::spawnWorkerLocked() {
+        auto worker = std::make_shared<Worker>();
+        worker->slots = threadsInUse_;
+        liveWorkers_.fetch_add(1, std::memory_order_acq_rel);
+        try {
+            worker->thread = std::thread(&Governor::workerLoop, this, worker);
+        } catch (...) {
+            liveWorkers_.fetch_sub(1, std::memory_order_acq_rel);
+            throw;
+        }
+        workers_.push_back(worker);
+        return worker;
     }
 
     /**
@@ -796,9 +866,9 @@ namespace thunder {
      * each one to completion, one runOneTask() per index, before taking the
      * next. The split into chunks was decided up front by
      * dispatchChunksLocked(). Exits once shutdown() is requested and the
-     * queue is drained.
+     * queue is drained, or immediately if the watchdog abandoned it.
      */
-    void Governor::workerLoop() {
+    void Governor::workerLoop(std::shared_ptr<Worker> self) {
         for (;;) {
             ChunkAssignment chunk;
             {
@@ -807,53 +877,217 @@ namespace thunder {
                     return shuttingDown_.load(std::memory_order_acquire) || !queue_.empty();
                 });
                 if (shuttingDown_.load(std::memory_order_acquire) && queue_.empty()) {
-                    return;
+                    break;
                 }
                 chunk = std::move(queue_.front());
                 queue_.pop_front();
             }
             for (size_t i = chunk.start; i < chunk.end; ++i) {
-                runOneTask(chunk.job, i);
+                if (!runOneTask(self, chunk.job, i, chunk.end)) {
+                    return;  // abandoned: the watchdog took over; touch nothing of the Governor
+                }
             }
+        }
+
+        // Normal exit. This is the last access to the Governor.
+        liveWorkers_.fetch_sub(1, std::memory_order_acq_rel);
+        {
+            std::lock_guard<std::mutex> lock(workersMutex_);
+        }
+        workersCv_.notify_all();
+    }
+
+    /**
+     * Called by a worker right after it published the deadline of its task.
+     * Wakes the watchdog only if that deadline is earlier than the instant
+     * the watchdog planned to wake at; otherwise the watchdog will see the
+     * task at its next planned wake anyway. The watchdog plans under the same
+     * mutex, so a wake-up can neither be lost nor arrive without need.
+     */
+    void Governor::announceDeadline(const std::chrono::steady_clock::time_point deadline) {
+        std::lock_guard<std::mutex> lock(watchdogMutex_);
+        if (deadline < plannedWake_) {
+            watchdogRefresh_.store(true, std::memory_order_release);
+            watchdogCv_.notify_one();
+        }
+    }
+
+    /** Earliest deadline among running tasks, or time_point::max() if none. */
+    std::chrono::steady_clock::time_point Governor::earliestDeadline() {
+        auto earliest = std::chrono::steady_clock::time_point::max();
+        std::lock_guard<std::mutex> lock(workersMutex_);
+        for (const auto &worker: workers_) {
+            std::lock_guard<std::mutex> workerLock(worker->m);
+            if (worker->phase == Worker::Phase::Running && worker->deadline < earliest) {
+                earliest = worker->deadline;
+            }
+        }
+        return earliest;
+    }
+
+    /**
+     * Abandons every worker whose current task is past its deadline. For each:
+     *  1. the rest of its chunk goes back to the front of the queue (before
+     *     the replacement starts, so a replacement can never miss it);
+     *  2. if a thread-limit slot is free, a replacement worker is started and
+     *     the abandoned thread is detached, holding that slot until it ends;
+     *     otherwise ErrorCode::ThreadLimitReached is raised and the pool
+     *     shrinks by one;
+     *  3. the timed-out item is recorded (TaskTimeout, C-class, is raised).
+     * If no worker is left afterwards, all queued work is failed, since
+     * nothing could ever run it.
+     */
+    void Governor::abandonExpiredWorkers(const std::chrono::steady_clock::time_point now) {
+        struct Expired {
+            std::shared_ptr<BatchJob> job;
+            size_t index;
+            size_t chunkEnd;
+            uint32_t timeoutMs;
+            bool slotReserved;
+        };
+        std::vector<Expired> expired;
+        {
+            std::lock_guard<std::mutex> lock(workersMutex_);
+            for (auto it = workers_.begin(); it != workers_.end();) {
+                const std::shared_ptr<Worker> worker = *it;
+                bool abandon = false;
+                {
+                    std::lock_guard<std::mutex> workerLock(worker->m);
+                    if (worker->phase == Worker::Phase::Running && worker->deadline <= now) {
+                        worker->phase = Worker::Phase::Abandoned;
+                        worker->holdsSlot = tryAcquireThreadSlot();
+                        expired.push_back({worker->job, worker->index, worker->chunkEnd,
+                                           worker->timeoutMs, worker->holdsSlot});
+                        busyWorkers_.fetch_sub(1, std::memory_order_relaxed);
+                        abandon = true;
+                    }
+                }
+                if (abandon) {
+                    worker->thread.detach();
+                    it = workers_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+
+        for (const Expired &e: expired) {
+            raise(ErrorCode::TaskTimeout);
+
+            if (e.index + 1 < e.chunkEnd) {
+                {
+                    std::lock_guard<std::mutex> lock(queueMutex_);
+                    queue_.push_front(ChunkAssignment{e.job, e.index + 1, e.chunkEnd});
+                }
+                queueCv_.notify_all();
+            }
+
+            bool replaced = false;
+            if (e.slotReserved) {
+                try {
+                    std::lock_guard<std::mutex> lock(workersMutex_);
+                    spawnWorkerLocked();
+                    replaced = true;
+                } catch (...) {
+                    // Thread creation failed; handled like a reached limit below.
+                }
+            }
+            // The abandoned worker no longer pulls work. This comes after the
+            // replacement was counted, so the live count never dips to zero
+            // while a replacement is on its way.
+            liveWorkers_.fetch_sub(1, std::memory_order_acq_rel);
+            {
+                std::lock_guard<std::mutex> lock(workersMutex_);
+            }
+            workersCv_.notify_all();
+            if (!replaced) {
+                raise(ErrorCode::ThreadLimitReached, "worker pool shrank to " +
+                      std::to_string(liveWorkers_.load(std::memory_order_acquire)) + " thread(s)");
+            }
+
+            ItemResult item;
+            item.status = ItemStatus::TimedOut;
+            item.error = "task exceeded the timeout of " + std::to_string(e.timeoutMs) + " ms";
+            recordOutcome(*e.job, e.index, std::move(item));
+        }
+
+        if (!expired.empty() && liveWorkers_.load(std::memory_order_acquire) == 0) {
+            failStrandedWork();
         }
     }
 
     /**
-     * Body of the watchdog thread. It sleeps until the next thing that needs
-     * doing (at most timing::kWatchdogTick, or sooner if Vortex asked for a
-     * shorter pulse interval), wakes immediately on shutdown, and then does
-     * two things:
-     *  - While a script is running with hang protection on, checks the master
-     *    thread's last heartbeat. If it is older than
-     *    timing::kMasterPulseDeadline, raises ErrorCode::MasterPulseMissed
-     *    (B-class): the script is considered killed and the engine returns to
-     *    Ready without a restart.
-     *  - Sends the pulse callback to Vortex once per configured interval.
-     *    The interval cannot be finer than what the watchdog wakes for, which
-     *    is why it wakes at least that often while a callback is set.
+     * Fails every queued item, and every job that would start after them,
+     * when no worker thread is left to run anything. Without this, wait()
+     * would block forever. Each failed item says why, so the plugin and the
+     * user can see the cause.
+     */
+    void Governor::failStrandedWork() {
+        for (;;) {
+            std::deque<ChunkAssignment> stranded;
+            {
+                std::lock_guard<std::mutex> lock(queueMutex_);
+                stranded.swap(queue_);
+            }
+            if (stranded.empty()) return;
+            for (const ChunkAssignment &chunk: stranded) {
+                for (size_t i = chunk.start; i < chunk.end; ++i) {
+                    ItemResult item;
+                    item.status = ItemStatus::Failed;
+                    item.error = "no worker thread is available: every worker is stuck on a timed-out task";
+                    recordOutcome(*chunk.job, i, std::move(item));
+                }
+            }
+            // Finishing a job may have started the next pending one, whose
+            // chunks are now in the queue; the next iteration fails those too.
+        }
+    }
+
+    /**
+     * Body of the watchdog thread. Each round it
+     *  1. plans its next wake-up as the earliest of: the next housekeeping
+     *     tick (timing::kWatchdogTick), the next Vortex pulse, and the
+     *     earliest task deadline, and sleeps until then (or until a worker
+     *     announces an earlier deadline, or it is told to stop);
+     *  2. abandons workers whose task is past its deadline;
+     *  3. while a script is running with hang protection on, checks the master
+     *     thread's last heartbeat: if it is older than
+     *     timing::kMasterPulseDeadline, raises ErrorCode::MasterPulseMissed
+     *     (B-class), the script is considered killed and the engine returns
+     *     to Ready without a restart;
+     *  4. sends the pulse callback to Vortex once per configured interval.
+     *
+     * Because task deadlines are event-driven, a task timeout is detected at
+     * its deadline, not at the next tick, and an idle engine only wakes for
+     * the housekeeping tick.
      */
     void Governor::watchdogLoop() {
         using namespace std::chrono;
         auto lastPulseSent = steady_clock::now();
 
         while (true) {
-            milliseconds sleepFor = timing::kWatchdogTick;
-            {
-                std::lock_guard<std::mutex> lock(callbackMutex_);
-                if (pulseCallback_ && pulseInterval_ < sleepFor) {
-                    sleepFor = std::max(pulseInterval_, milliseconds(1));
-                }
-            }
             {
                 std::unique_lock<std::mutex> lock(watchdogMutex_);
-                watchdogCv_.wait_for(lock, sleepFor, [&] {
-                    return shuttingDown_.load(std::memory_order_acquire) ||
+                if (watchdogStop_.load(std::memory_order_acquire)) break;
+
+                auto wake = steady_clock::now() + timing::kWatchdogTick;
+                {
+                    std::lock_guard<std::mutex> cbLock(callbackMutex_);
+                    if (pulseCallback_) wake = std::min(wake, lastPulseSent + pulseInterval_);
+                }
+                // Scanned while holding watchdogMutex_, which is what
+                // announceDeadline() synchronizes on (see there).
+                wake = std::min(wake, earliestDeadline());
+                plannedWake_ = wake;
+
+                watchdogCv_.wait_until(lock, wake, [&] {
+                    return watchdogStop_.load(std::memory_order_acquire) ||
                            watchdogRefresh_.exchange(false, std::memory_order_acq_rel);
                 });
+                if (watchdogStop_.load(std::memory_order_acquire)) break;
             }
-            if (shuttingDown_.load(std::memory_order_acquire)) {
-                break;
-            }
+
+            abandonExpiredWorkers(steady_clock::now());
 
             if (scriptRunning_.load(std::memory_order_relaxed) && config().enableHangProtection) {
                 const auto nowMs = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
@@ -877,4 +1111,5 @@ namespace thunder {
             }
         }
     }
+
 } // namespace thunder

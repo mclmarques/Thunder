@@ -22,7 +22,7 @@ namespace thunder {
                         "master thread missed its pulse deadline; presumed hung, killed and reset to Ready"};
             case ErrorCode::ThreadLimitReached:
                 return {code, FailureClass::C, "ThreadLimitReached",
-                        "thread limit reached; task ran without hang protection"};
+                        "thread limit reached; a stuck worker could not be replaced and the worker pool shrank"};
             case ErrorCode::TaskTimeout:
                 return {code, FailureClass::C, "TaskTimeout",
                         "task exceeded the task timeout and was abandoned (soft-hang caveat)"};
