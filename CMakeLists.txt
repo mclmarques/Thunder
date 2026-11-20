@@ -62,6 +62,7 @@ add_library(Thunder SHARED
         src/op_registry_core.cpp
         ${THUNDER_PUBLIC_HEADERS}
         ${GENERATED_SOURCES}
+        src/engine.cpp
 )
 
 target_include_directories(Thunder

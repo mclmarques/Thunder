@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -219,11 +220,16 @@ private:
 // both end up here. One ParamBag applies to every image in the call (not
 // per image — see the FieldSchema comment above), resolved exactly once,
 // then fanned out into one Governor::ImageTask per image.
+//
+// `imageRegistry` is a shared_ptr on purpose: every task holds a copy, so the
+// registry stays alive for as long as any task of this call is still running.
+// A task abandoned after a timeout can outlive the engine that created it; with
+// a plain reference it would touch a destroyed registry when it finally wakes.
 inline ResultHandle dispatchOperation(Governor& governor,
                                        const OperationRegistry& registry,
                                        OpId id,
                                        const std::vector<Image>& images,
-                                       ImageRegistry& imageRegistry,
+                                       std::shared_ptr<ImageRegistry> imageRegistry,
                                        const ParamBag& params = {}) {
     const OperationDescriptor& descriptor = registry.at(id);
     const ResolvedParams resolved = resolveParams(params, descriptor.schema);
@@ -232,12 +238,12 @@ inline ResultHandle dispatchOperation(Governor& governor,
     std::vector<Governor::ImageTask> tasks;
     tasks.reserve(images.size());
     for (const Image& image : images) {
-        // `handler` and `resolved` are captured by value: each task must
-        // outlive this function call (they run on worker threads later),
-        // so nothing here may reference `registry` or `descriptor` by
+        // `handler`, `resolved` and `imageRegistry` are captured by value: each
+        // task must outlive this function call (they run on worker threads
+        // later), so nothing here may reference `registry` or `descriptor` by
         // pointer/reference once dispatchOperation() returns.
-        tasks.push_back([handler, image, &imageRegistry, resolved]() -> WrapperResult {
-            return handler(std::vector<Image>{image}, imageRegistry, resolved);
+        tasks.push_back([handler, image, imageRegistry, resolved]() -> WrapperResult {
+            return handler(std::vector<Image>{image}, *imageRegistry, resolved);
         });
     }
     return governor.submitBatch(std::move(tasks));

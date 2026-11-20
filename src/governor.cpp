@@ -92,6 +92,8 @@ namespace thunder {
         // Own copy of the slot counter, so an abandoned worker can give its
         // slot back without any access to the (possibly destroyed) Governor.
         std::shared_ptr<std::atomic<int32_t>> slots;
+        // Own copy of the stuck-task counter, for the same reason.
+        std::shared_ptr<std::atomic<int32_t>> abandonedTasks;
     };
 
     namespace {
@@ -108,7 +110,8 @@ namespace thunder {
     } // namespace
 
     /** Creates a governor bound to an image registry. Call initialize() before use. */
-    Governor::Governor(ImageRegistry &registry) : registry_(registry) {
+    Governor::Governor(ImageRegistry &registry, std::shared_ptr<std::atomic<int32_t> > abandonedTasks)
+        : registry_(registry), abandonedTasks_(std::move(abandonedTasks)) {
     }
 
     /** Stops all worker threads. Equivalent to shutdown(). */
@@ -817,6 +820,7 @@ namespace thunder {
                 // for this thread, using our own copy of the counter, and do
                 // nothing else.
                 if (worker->holdsSlot) worker->slots->fetch_sub(1, std::memory_order_acq_rel);
+                worker->abandonedTasks->fetch_sub(1, std::memory_order_acq_rel);
                 return false;
             }
             worker->phase = Worker::Phase::Idle;
@@ -850,6 +854,7 @@ namespace thunder {
     std::shared_ptr<Governor::Worker> Governor::spawnWorkerLocked() {
         auto worker = std::make_shared<Worker>();
         worker->slots = threadsInUse_;
+        worker->abandonedTasks = abandonedTasks_;
         liveWorkers_.fetch_add(1, std::memory_order_acq_rel);
         try {
             worker->thread = std::thread(&Governor::workerLoop, this, worker);
@@ -956,6 +961,7 @@ namespace thunder {
                     if (worker->phase == Worker::Phase::Running && worker->deadline <= now) {
                         worker->phase = Worker::Phase::Abandoned;
                         worker->holdsSlot = tryAcquireThreadSlot();
+                        abandonedTasks_->fetch_add(1, std::memory_order_acq_rel);
                         expired.push_back({worker->job, worker->index, worker->chunkEnd,
                                            worker->timeoutMs, worker->holdsSlot});
                         busyWorkers_.fetch_sub(1, std::memory_order_relaxed);

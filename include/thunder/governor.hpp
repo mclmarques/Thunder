@@ -78,7 +78,13 @@ public:
     using PulseCallback = std::function<void(EngineState)>;  // Governor -> Vortex heartbeat
     using ImageTask = std::function<WrapperResult()>;        // one unit of scheduled work
 
-    explicit Governor(ImageRegistry& registry);
+    // `abandonedTasks` counts tasks that were abandoned after a timeout and are
+    // still running. The caller may pass its own counter so the count survives
+    // this Governor (the Engine does, across restarts); by default a private
+    // one is used.
+    explicit Governor(ImageRegistry& registry,
+                      std::shared_ptr<std::atomic<int32_t>> abandonedTasks =
+                          std::make_shared<std::atomic<int32_t>>(0));
     ~Governor();
 
     Governor(const Governor&) = delete;
@@ -110,6 +116,13 @@ public:
 
     // --- Core metrics: always readable by both Vortex and Lua --------------------
     [[nodiscard]] int32_t activeThreadCount() const noexcept { return busyWorkers_.load(std::memory_order_relaxed); }
+    // Worker threads that still pull work: the pool size minus workers that were
+    // abandoned and not replaced. 0 means no job can run any more.
+    [[nodiscard]] int32_t liveWorkerCount() const noexcept { return liveWorkers_.load(std::memory_order_relaxed); }
+    // Tasks abandoned after a timeout that have not returned yet. Such a task
+    // may still read and write the pixel buffers it was given, so a caller that
+    // owns those buffers must not free them while this is above zero.
+    [[nodiscard]] int32_t abandonedTaskCount() const noexcept { return abandonedTasks_->load(std::memory_order_relaxed); }
     [[nodiscard]] size_t memoryLimitBytes() const noexcept { return resolvedMemoryLimitBytes_.load(std::memory_order_relaxed); }
     [[nodiscard]] size_t currentMemoryUsageBytes() const;
 
@@ -250,6 +263,9 @@ private:
     // itself is not counted. When no slot is free, a stuck worker is not
     // replaced (ErrorCode::ThreadLimitReached) and the pool shrinks.
     std::atomic<int32_t> threadLimit_{0};
+    // See abandonedTaskCount(). Shared so an abandoned worker can decrement it
+    // after the Governor is gone.
+    std::shared_ptr<std::atomic<int32_t>> abandonedTasks_;
     // Shared (not a plain atomic) because an abandoned worker may outlive the
     // Governor. It holds its own copy of this pointer and returns its slot
     // there, so it never touches the Governor.
