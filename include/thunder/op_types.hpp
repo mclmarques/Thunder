@@ -53,11 +53,12 @@ enum class OpId : uint32_t {
                            // op_registry_core.cpp) — first real, worked
                            // example end-to-end through this layer.
 
-    // BLUR, INCREASE_CONTRAST, HISTOGRAM, HASHCOMPUTE from
-    // engine_operations.md's own illustrative examples live in imgproc/
-    // photo, which don't have generated wrappers checked in yet — add
-    // their OpId values here (next: =2, =3, ...) once that codegen output
-    // exists. Do not renumber ConvertScaleAbs to make room; append after.
+    // --- imgproc module --------------------------------------------------
+    GaussianBlur = 2,
+    CvtColor = 3,
+    Resize = 4,
+    Threshold = 5,
+    Flip = 6,
 };
 
 // ---------------------------------------------------------------------------
@@ -187,6 +188,7 @@ using OperationHandler = std::function<WrapperResult(const std::vector<Image>&, 
 
 struct OperationDescriptor {
     OpId id = OpId::Invalid;
+    std::string name;
     std::vector<FieldSchema> schema;
     OperationHandler handler;
 };
@@ -194,6 +196,18 @@ struct OperationDescriptor {
 class OperationRegistry {
 public:
     void registerOp(OperationDescriptor descriptor) {
+        if (ops_.find(descriptor.id) != ops_.end()) {
+            throw std::invalid_argument("OperationRegistry: duplicate OP_ID");
+        }
+        for (const auto& [id, op] : ops_) {
+            if (op.name == descriptor.name) {
+                throw std::invalid_argument("OperationRegistry: duplicate operation name");
+            }
+        }
+        // Validate schema defaults satisfying their own constraints.
+        // If they don't, resolveParams will throw std::invalid_argument.
+        resolveParams({}, descriptor.schema);
+
         const OpId id = descriptor.id;
         ops_.emplace(id, std::move(descriptor));
     }

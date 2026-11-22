@@ -587,11 +587,24 @@ namespace thunder {
      */
     ResultHandle Governor::submitBatch(std::vector<ImageTask> perImageTasks) {
         recordScriptHeartbeat();
+
+        uint64_t id;
+        auto job = std::make_shared<BatchJob>();
+
         if (perImageTasks.empty()) {
-            throw std::invalid_argument("submitBatch(): no tasks given");
+            job->remaining.store(0, std::memory_order_relaxed);
+            job->done.store(true, std::memory_order_release);
+
+            std::lock_guard<std::mutex> lock(queueMutex_);
+            if (shuttingDown_.load(std::memory_order_acquire)) {
+                throw std::logic_error("submitBatch(): the engine has been shut down");
+            }
+            std::lock_guard<std::mutex> jobsLock(jobsMutex_);
+            id = nextHandleId_++;
+            jobs_[id] = job;
+            return ResultHandle{id};
         }
 
-        auto job = std::make_shared<BatchJob>();
         job->tasks = std::move(perImageTasks);
         job->items.resize(job->tasks.size());
         for (size_t i = 0; i < job->items.size(); ++i) {
@@ -600,7 +613,6 @@ namespace thunder {
         }
         job->remaining.store(job->tasks.size(), std::memory_order_relaxed);
 
-        uint64_t id;
         {
             std::lock_guard<std::mutex> lock(queueMutex_);
             // Checked under queueMutex_, the same lock shutdown() holds when it

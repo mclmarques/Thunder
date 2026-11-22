@@ -1,9 +1,21 @@
 #include "thunder/op_types.hpp"
 
 #include "generated/core_generated.hpp"  // needs real OpenCV — see op_types.hpp's file header
+#include "generated/imgproc_generated.hpp"
 #include "thunder/op_registry_core.hpp"
+#include <opencv2/imgproc.hpp>
+#include <cmath>
 
 namespace thunder {
+
+// A validator for kernel sizes and other dimensions that require odd integer values.
+static bool validateOddInteger(const ParamValue& val) {
+    if (!std::holds_alternative<double>(val)) return false;
+    const double n = std::get<double>(val);
+    double intPart;
+    if (std::modf(n, &intPart) != 0.0) return false;
+    return (static_cast<int>(intPart) % 2) != 0;
+}
 
 // First real, hand-curated manifest entry (engine_operations.md 3.2 —
 // "manifest.json ... does not exist yet"). This is what an eventual
@@ -17,6 +29,7 @@ OperationRegistry buildCoreOperationRegistry() {
 
     registry.registerOp(OperationDescriptor{
         OpId::ConvertScaleAbs,
+        "CONVERT_SCALE_ABS",
         {
             // OpenCV's own convertScaleAbs defaults to alpha=1, beta=0
             // (an identity transform) when called without them — mirrored
@@ -27,6 +40,74 @@ OperationRegistry buildCoreOperationRegistry() {
         },
         [](const std::vector<Image>& images, ImageRegistry& reg, const ResolvedParams& p) -> WrapperResult {
             return generated::op_CONVERT_SCALE_ABS(images, reg, p.getNumber("alpha"), p.getNumber("beta"));
+        },
+    });
+
+    registry.registerOp(OperationDescriptor{
+        OpId::GaussianBlur,
+        "GAUSSIAN_BLUR",
+        {
+            FieldSchema{"ksizeX", ParamType::Number, ParamValue{3.0}, 1.0, std::nullopt, validateOddInteger},
+            FieldSchema{"ksizeY", ParamType::Number, ParamValue{3.0}, 1.0, std::nullopt, validateOddInteger},
+            FieldSchema{"sigmaX", ParamType::Number, ParamValue{0.0}, std::nullopt, std::nullopt, nullptr},
+            FieldSchema{"sigmaY", ParamType::Number, ParamValue{0.0}, std::nullopt, std::nullopt, nullptr},
+            FieldSchema{"borderType", ParamType::Number, ParamValue{static_cast<double>(cv::BORDER_DEFAULT)}, std::nullopt, std::nullopt, nullptr},
+        },
+        [](const std::vector<Image>& images, ImageRegistry& reg, const ResolvedParams& p) -> WrapperResult {
+            cv::Size ksize(static_cast<int>(p.getNumber("ksizeX")), static_cast<int>(p.getNumber("ksizeY")));
+            return generated::op_GAUSSIAN_BLUR(images, reg, ksize, p.getNumber("sigmaX"), p.getNumber("sigmaY"), static_cast<int>(p.getNumber("borderType")));
+        },
+    });
+
+    registry.registerOp(OperationDescriptor{
+        OpId::CvtColor,
+        "CVT_COLOR",
+        {
+            FieldSchema{"code", ParamType::Number, ParamValue{static_cast<double>(cv::COLOR_BGR2GRAY)}, std::nullopt, std::nullopt, nullptr},
+            FieldSchema{"dstCn", ParamType::Number, ParamValue{0.0}, 0.0, std::nullopt, nullptr},
+        },
+        [](const std::vector<Image>& images, ImageRegistry& reg, const ResolvedParams& p) -> WrapperResult {
+            return generated::op_CVT_COLOR(images, reg, static_cast<int>(p.getNumber("code")), static_cast<int>(p.getNumber("dstCn")));
+        },
+    });
+
+    registry.registerOp(OperationDescriptor{
+        OpId::Resize,
+        "RESIZE",
+        {
+            FieldSchema{"dsizeX", ParamType::Number, ParamValue{0.0}, 0.0, std::nullopt, nullptr},
+            FieldSchema{"dsizeY", ParamType::Number, ParamValue{0.0}, 0.0, std::nullopt, nullptr},
+            FieldSchema{"fx", ParamType::Number, ParamValue{0.0}, 0.0, std::nullopt, nullptr},
+            FieldSchema{"fy", ParamType::Number, ParamValue{0.0}, 0.0, std::nullopt, nullptr},
+            FieldSchema{"interpolation", ParamType::Number, ParamValue{static_cast<double>(cv::INTER_LINEAR)}, std::nullopt, std::nullopt, nullptr},
+        },
+        [](const std::vector<Image>& images, ImageRegistry& reg, const ResolvedParams& p) -> WrapperResult {
+            cv::Size dsize(static_cast<int>(p.getNumber("dsizeX")), static_cast<int>(p.getNumber("dsizeY")));
+            return generated::op_RESIZE(images, reg, dsize, p.getNumber("fx"), p.getNumber("fy"), static_cast<int>(p.getNumber("interpolation")));
+        },
+    });
+
+    registry.registerOp(OperationDescriptor{
+        OpId::Threshold,
+        "THRESHOLD",
+        {
+            FieldSchema{"thresh", ParamType::Number, ParamValue{0.0}, std::nullopt, std::nullopt, nullptr},
+            FieldSchema{"maxval", ParamType::Number, ParamValue{0.0}, std::nullopt, std::nullopt, nullptr},
+            FieldSchema{"type", ParamType::Number, ParamValue{static_cast<double>(cv::THRESH_BINARY)}, std::nullopt, std::nullopt, nullptr},
+        },
+        [](const std::vector<Image>& images, ImageRegistry& reg, const ResolvedParams& p) -> WrapperResult {
+            return generated::op_THRESHOLD(images, reg, p.getNumber("thresh"), p.getNumber("maxval"), static_cast<int>(p.getNumber("type")));
+        },
+    });
+
+    registry.registerOp(OperationDescriptor{
+        OpId::Flip,
+        "FLIP",
+        {
+            FieldSchema{"flipCode", ParamType::Number, ParamValue{1.0}, std::nullopt, std::nullopt, nullptr},
+        },
+        [](const std::vector<Image>& images, ImageRegistry& reg, const ResolvedParams& p) -> WrapperResult {
+            return generated::op_FLIP(images, reg, static_cast<int>(p.getNumber("flipCode")));
         },
     });
 

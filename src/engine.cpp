@@ -151,9 +151,6 @@ namespace thunder {
     // ---- AUTOMATIC mode ---------------------------------------------------
 
     ResultHandle Engine::dispatch(const std::vector<Image> &images, const OpId op, const ParamBag &params) {
-        if (images.empty()) {
-            throw std::invalid_argument("Engine::dispatch(): no images given");
-        }
         const auto core = usable();
         const ResultHandle inner = dispatchOperation(core->governor, core->operations, op, images,
                                                      core->images, params);
