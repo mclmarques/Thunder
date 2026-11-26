@@ -1,5 +1,7 @@
 #pragma once
 
+#include "thunder/export.hpp"
+
 #include <cstdint>
 #include <optional>
 
@@ -9,7 +11,7 @@ class ImageRegistry;  // defined in image_impl.hpp (engine-internal)
 
 // Opaque handle into ImageRegistry's slot table. generation == 0 is reserved
 // for "invalid" — a default-constructed ImageHandle is never valid.
-struct ImageHandle {
+struct THUNDER_API ImageHandle {
     uint32_t slot = 0;
     uint32_t generation = 0;
 
@@ -17,7 +19,7 @@ struct ImageHandle {
 };
 
 // Region of interest, in pixels, relative to the backing Mat's origin.
-struct Roi {
+struct THUNDER_API Roi {
     int x = 0;
     int y = 0;
     int width = 0;
@@ -28,7 +30,7 @@ struct Roi {
 
 // Lua-facing image handle. A thin, script-safe wrapper over a slot in
 // ImageRegistry — never owns pixel data directly (see image_impl.hpp).
-class Image {
+class THUNDER_API Image {
 public:
     Image() = default;
     // `registry` is engine-internal and never exposed to scripts; it only

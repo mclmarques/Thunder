@@ -1,5 +1,7 @@
 #pragma once
 
+#include "thunder/export.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -31,7 +33,7 @@ enum class EngineState : uint8_t {
     Crashed,
 };
 
-struct LastError {
+struct THUNDER_API LastError {
     FailureClass type = FailureClass::D;
     int code = 0;
     std::string message;
@@ -40,7 +42,7 @@ struct LastError {
 
 // Vortex-settable configuration
 
-struct EngineConfig {
+struct THUNDER_API EngineConfig {
     std::optional<size_t> memoryLimitBytes;
     bool enableHangProtection = true;
     std::optional<uint32_t> taskTimeoutMs;
@@ -52,11 +54,11 @@ struct EngineConfig {
 };
 
 
-struct PluginHandle {
+struct THUNDER_API PluginHandle {
     uint64_t id = 0;
     [[nodiscard]] bool valid() const noexcept { return id != 0; }
 };
-struct ResultHandle {
+struct THUNDER_API ResultHandle {
     uint64_t id = 0;
     [[nodiscard]] bool valid() const noexcept { return id != 0; }
 };
@@ -160,6 +162,7 @@ public:
     // Throws std::logic_error while work is still in flight or if the engine
     // is Crashed (a crashed engine must be restarted, not reused).
     void endRun();
+    void releaseImage(const Image& image);
 
     // Not enforced yet — to be defined in the future
     [[nodiscard]] size_t maxQueueDepth() const noexcept { return maxQueueDepth_; }

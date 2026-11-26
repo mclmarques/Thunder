@@ -1,5 +1,7 @@
 #pragma once
 
+#include "thunder/export.hpp"
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -23,7 +25,7 @@ namespace thunder {
      * Valid only until the image is modified, endRun() is called, or the
      * engine is shut down or restarted. Copy or consume the pixels before then.
      */
-    struct PixelView {
+    struct THUNDER_API PixelView {
         const uint8_t *data = nullptr;
         int rows = 0;
         int cols = 0;
@@ -49,7 +51,7 @@ namespace thunder {
      *  - Images are handles into the engine. importImage() wraps Vortex's
      *    pixel buffer WITHOUT copying; Vortex keeps owning that memory and
      *    must keep it alive until endRun(), shutdown() or restart() AND until
-     *    stuckTaskCount() is zero. Operations modify those pixels in place.
+     *    stuckTaskCount() is zero. Operations may modify those pixels in place where it is safe to do so.
      *
      *  - A task that exceeds its timeout is abandoned, not killed: C++ cannot
      *    stop a thread that is inside an OpenCV call. Such a task may keep
@@ -64,7 +66,7 @@ namespace thunder {
      *    ResultHandle is detected and rejected; an Image is not, so do not
      *    reuse one.)
      */
-    class Engine {
+    class THUNDER_API Engine {
     public:
         using ErrorCallback = Governor::ErrorCallback;
         using PulseCallback = Governor::PulseCallback;

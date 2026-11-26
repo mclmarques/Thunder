@@ -1,5 +1,7 @@
 #pragma once
 
+#include "thunder/export.hpp"
+
 #include <chrono>
 #include <cstdint>
 #include <stdexcept>
@@ -88,7 +90,7 @@ namespace thunder {
      * what() returns "<Name>: <catalog message>" with ": <detail>" appended
      * when a detail was given.
      */
-    class EngineError : public std::runtime_error {
+    class THUNDER_API EngineError : public std::runtime_error {
     public:
         /**
          * @param code    Catalog code for this failure.

@@ -5,10 +5,18 @@
 #include "thunder/op_registry_core.hpp"
 #include <opencv2/imgproc.hpp>
 #include <cmath>
+#include <limits>
 
 namespace thunder {
 
 // A validator for kernel sizes and other dimensions that require odd integer values.
+static bool validateIsInt(const ParamValue& val) {
+    if (!std::holds_alternative<double>(val)) return false;
+    const double n = std::get<double>(val);
+    if (std::isnan(n) || std::isinf(n)) return false;
+    return n >= std::numeric_limits<int>::min() && n <= std::numeric_limits<int>::max();
+}
+
 static bool validateOddInteger(const ParamValue& val) {
     if (!std::holds_alternative<double>(val)) return false;
     const double n = std::get<double>(val);
@@ -51,7 +59,7 @@ OperationRegistry buildCoreOperationRegistry() {
             FieldSchema{"ksizeY", ParamType::Number, ParamValue{3.0}, 1.0, std::nullopt, validateOddInteger},
             FieldSchema{"sigmaX", ParamType::Number, ParamValue{0.0}, std::nullopt, std::nullopt, nullptr},
             FieldSchema{"sigmaY", ParamType::Number, ParamValue{0.0}, std::nullopt, std::nullopt, nullptr},
-            FieldSchema{"borderType", ParamType::Number, ParamValue{static_cast<double>(cv::BORDER_DEFAULT)}, std::nullopt, std::nullopt, nullptr},
+            FieldSchema{"borderType", ParamType::Number, ParamValue{static_cast<double>(cv::BORDER_DEFAULT)}, 0.0, 16.0, validateIsInt},
         },
         [](const std::vector<Image>& images, ImageRegistry& reg, const ResolvedParams& p) -> WrapperResult {
             cv::Size ksize(static_cast<int>(p.getNumber("ksizeX")), static_cast<int>(p.getNumber("ksizeY")));
@@ -63,7 +71,7 @@ OperationRegistry buildCoreOperationRegistry() {
         OpId::CvtColor,
         "CVT_COLOR",
         {
-            FieldSchema{"code", ParamType::Number, ParamValue{static_cast<double>(cv::COLOR_BGR2GRAY)}, std::nullopt, std::nullopt, nullptr},
+            FieldSchema{"code", ParamType::Number, ParamValue{static_cast<double>(cv::COLOR_BGR2GRAY)}, 0.0, 350.0, validateIsInt},
             FieldSchema{"dstCn", ParamType::Number, ParamValue{0.0}, 0.0, std::nullopt, nullptr},
         },
         [](const std::vector<Image>& images, ImageRegistry& reg, const ResolvedParams& p) -> WrapperResult {
@@ -79,11 +87,16 @@ OperationRegistry buildCoreOperationRegistry() {
             FieldSchema{"dsizeY", ParamType::Number, ParamValue{0.0}, 0.0, std::nullopt, nullptr},
             FieldSchema{"fx", ParamType::Number, ParamValue{0.0}, 0.0, std::nullopt, nullptr},
             FieldSchema{"fy", ParamType::Number, ParamValue{0.0}, 0.0, std::nullopt, nullptr},
-            FieldSchema{"interpolation", ParamType::Number, ParamValue{static_cast<double>(cv::INTER_LINEAR)}, std::nullopt, std::nullopt, nullptr},
+            FieldSchema{"interpolation", ParamType::Number, ParamValue{static_cast<double>(cv::INTER_LINEAR)}, 0.0, 8.0, validateIsInt},
         },
         [](const std::vector<Image>& images, ImageRegistry& reg, const ResolvedParams& p) -> WrapperResult {
             cv::Size dsize(static_cast<int>(p.getNumber("dsizeX")), static_cast<int>(p.getNumber("dsizeY")));
-            return generated::op_RESIZE(images, reg, dsize, p.getNumber("fx"), p.getNumber("fy"), static_cast<int>(p.getNumber("interpolation")));
+            double fx = p.getNumber("fx");
+            double fy = p.getNumber("fy");
+            if (dsize.width <= 0 || dsize.height <= 0 && (fx <= 0.0 || fy <= 0.0)) {
+                throw std::invalid_argument("RESIZE requires either positive dsize or both fx and fy > 0");
+            }
+            return generated::op_RESIZE(images, reg, dsize, fx, fy, static_cast<int>(p.getNumber("interpolation")));
         },
     });
 
@@ -93,7 +106,7 @@ OperationRegistry buildCoreOperationRegistry() {
         {
             FieldSchema{"thresh", ParamType::Number, ParamValue{0.0}, std::nullopt, std::nullopt, nullptr},
             FieldSchema{"maxval", ParamType::Number, ParamValue{0.0}, std::nullopt, std::nullopt, nullptr},
-            FieldSchema{"type", ParamType::Number, ParamValue{static_cast<double>(cv::THRESH_BINARY)}, std::nullopt, std::nullopt, nullptr},
+            FieldSchema{"type", ParamType::Number, ParamValue{static_cast<double>(cv::THRESH_BINARY)}, 0.0, 16.0, validateIsInt},
         },
         [](const std::vector<Image>& images, ImageRegistry& reg, const ResolvedParams& p) -> WrapperResult {
             return generated::op_THRESHOLD(images, reg, p.getNumber("thresh"), p.getNumber("maxval"), static_cast<int>(p.getNumber("type")));
@@ -104,7 +117,7 @@ OperationRegistry buildCoreOperationRegistry() {
         OpId::Flip,
         "FLIP",
         {
-            FieldSchema{"flipCode", ParamType::Number, ParamValue{1.0}, std::nullopt, std::nullopt, nullptr},
+            FieldSchema{"flipCode", ParamType::Number, ParamValue{1.0}, std::nullopt, std::nullopt, validateIsInt},
         },
         [](const std::vector<Image>& images, ImageRegistry& reg, const ResolvedParams& p) -> WrapperResult {
             return generated::op_FLIP(images, reg, static_cast<int>(p.getNumber("flipCode")));

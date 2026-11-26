@@ -1,5 +1,7 @@
 #pragma once
 
+#include "thunder/export.hpp"
+
 #include <optional>
 #include <string>
 #include <variant>
@@ -16,7 +18,7 @@ namespace thunder {
         std::vector<double>
     >;
 
-    struct NamedData {
+    struct THUNDER_API NamedData {
         std::string name;
         DataValue value;
     };
@@ -24,7 +26,7 @@ namespace thunder {
     /**
      * Class that standardizes the returns types for Vortex
      */
-    class WrapperResult {
+    class THUNDER_API WrapperResult {
     public:
         WrapperResult() = default;  // void op, no output params
 

@@ -71,6 +71,15 @@ thunder::WrapperResult op_{op_id}({params}) {{
     return {wrap_result};
 }}"""
 
+IN_PLACE_CAPABLE = {
+    "CONVERT_SCALE_ABS",
+    "THRESHOLD",
+    "FLIP",
+}
+
+def _returns_single_image(spec: WrapperSpec) -> bool:
+    return (spec.has_output_params and spec.primary_image_source in ("return", "param")) or spec.output_is_image
+
 def _signature_params(spec: WrapperSpec) -> str:
     parts = ["const std::vector<thunder::Image>& images", "thunder::ImageRegistry& reg"]
     parts += [
@@ -78,11 +87,21 @@ def _signature_params(spec: WrapperSpec) -> str:
         for p in spec.scalar_params
         if p.direction != "out"
     ]
+    if _returns_single_image(spec):
+        parts.append("bool inPlace = true")
     return ", ".join(parts)
 
 
 def _locals(spec: WrapperSpec) -> str:
-    lines = [p.cpp_local_decl for p in (spec.image_params + spec.scalar_params)]
+    lines = []
+    for p in (spec.image_params + spec.scalar_params):
+        if p.direction == "out" and p.rule.cpp_type == "Mat":
+            if spec.op_id in IN_PLACE_CAPABLE:
+                lines.append(f"cv::Mat {p.name}_ = inPlace ? thunder::toMat(images[0], reg) : cv::Mat();")
+            else:
+                lines.append(f"cv::Mat {p.name}_{{}};")
+        else:
+            lines.append(p.cpp_local_decl)
     return "\n".join(f"    {line}" for line in lines)
 
 
@@ -113,16 +132,21 @@ def _wrap_result(spec: WrapperSpec) -> str:
 
         image_expr = "std::nullopt"
         if spec.primary_image_source == "return":
-            image_expr = f"std::make_optional({spec.return_rule.from_cpp_expr.format(src='result_')})"
+            s = spec.return_rule.from_cpp_expr.format(src='result_')
+            s = s.replace("reg)", "reg, inPlace ? images[0].handle() : thunder::ImageHandle{})")
+            image_expr = f"std::make_optional({s})"
         elif spec.primary_image_source == "param":
             p = spec.image_output_param
-            image_expr = f"std::make_optional({p.rule.from_cpp_expr.format(src=p.name + '_')})"
+            s = p.rule.from_cpp_expr.format(src=p.name + '_')
+            s = s.replace("reg)", "reg, inPlace ? images[0].handle() : thunder::ImageHandle{})")
+            image_expr = f"std::make_optional({s})"
 
         return f"thunder::WrapperResult::fromOutputs({outputs_expr}, {image_expr})"
 
     if spec.output_is_image:
-        image_expr = spec.return_rule.from_cpp_expr.format(src="result_")
-        return f"thunder::WrapperResult::fromImage({image_expr})"
+        s = spec.return_rule.from_cpp_expr.format(src="result_")
+        s = s.replace("reg)", "reg, inPlace ? images[0].handle() : thunder::ImageHandle{})")
+        return f"thunder::WrapperResult::fromImage({s})"
 
     if spec.output_is_data:
         data_expr = spec.return_rule.from_cpp_expr.format(src="result_")
@@ -164,7 +188,7 @@ def render_module(specs: Iterable[WrapperSpec], module: str, opencv_tag: str) ->
         includes=include_lines,
         declarations="\n".join(decls),
     )
-    source = SOURCE_TEMPLATE.format(module=module, definitions="\n\n".join(defs))
+    source = SOURCE_TEMPLATE.format(module=module, definitions="\n\n".join(d.replace("inPlace = true", "inPlace") for d in defs))
     return header, source
 
 

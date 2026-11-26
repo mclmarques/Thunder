@@ -260,12 +260,14 @@ namespace thunder {
             std::lock_guard<std::mutex> lock(configMutex_);
             activeConfig_ = pendingConfig_;
         }
-
-        recordScriptHeartbeat();
-        scriptRunning_.store(true, std::memory_order_relaxed);
+        scriptRunning_.store(true, std::memory_order_release);
         transitionTo(EngineState::Running);
 
-        scriptRunning_.store(false, std::memory_order_relaxed);
+        recordScriptHeartbeat();
+
+        // Simulate script execution here...
+
+        scriptRunning_.store(false, std::memory_order_release);
         transitionTo(EngineState::Ready);
 
         return ResultHandle{0};
@@ -373,6 +375,18 @@ namespace thunder {
 
     /** Publishes a new engine state. */
     void Governor::transitionTo(EngineState next) noexcept {
+        EngineState current = state_.load(std::memory_order_acquire);
+        if (current == EngineState::Crashed) return;
+
+        if (next == EngineState::Ready) {
+            if (scriptRunning_.load(std::memory_order_acquire)) {
+                return;
+            }
+        } else if (next == EngineState::Running) {
+            if (current == EngineState::Degraded) {
+                return;
+            }
+        }
         state_.store(next, std::memory_order_release);
     }
 
@@ -535,6 +549,8 @@ namespace thunder {
             std::lock_guard<std::mutex> lock(configMutex_);
             activeConfig_ = pendingConfig_;
         }
+        scriptRunning_.store(true, std::memory_order_release);
+        transitionTo(EngineState::Running);
 
         const size_t n = job->tasks.size();
         // One chunk per live worker (at least one, so a job is never dropped here;
@@ -560,6 +576,7 @@ namespace thunder {
      */
     void Governor::advanceToNextJob() {
         std::shared_ptr<BatchJob> next;
+        bool idle = false;
         {
             std::lock_guard<std::mutex> lock(queueMutex_);
             currentJob_.reset();
@@ -568,7 +585,13 @@ namespace thunder {
                 pendingJobs_.pop_front();
                 currentJob_ = next;
                 dispatchChunksLocked(next);
+            } else {
+                scriptRunning_.store(false, std::memory_order_release);
+                idle = true;
             }
+        }
+        if (idle) {
+            transitionTo(EngineState::Ready);
         }
         if (next) queueCv_.notify_all();
     }
@@ -594,7 +617,7 @@ namespace thunder {
         if (perImageTasks.empty()) {
             job->remaining.store(0, std::memory_order_relaxed);
             job->done.store(true, std::memory_order_release);
-
+            
             std::lock_guard<std::mutex> lock(queueMutex_);
             if (shuttingDown_.load(std::memory_order_acquire)) {
                 throw std::logic_error("submitBatch(): the engine has been shut down");

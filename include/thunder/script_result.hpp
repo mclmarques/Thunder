@@ -1,5 +1,7 @@
 #pragma once
 
+#include "thunder/export.hpp"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -31,7 +33,7 @@ namespace thunder {
      * `items[i]` is the answer for input `i`. A failed item has no outputs
      * and carries the reason in `error`.
      */
-    struct ItemResult {
+    struct THUNDER_API ItemResult {
         /** Position of this item in the original input list. */
         int index = -1;
         ItemStatus status = ItemStatus::Failed;
@@ -67,7 +69,7 @@ namespace thunder {
      *
      * Changing this shape is a version-breaking change of the public API.
      */
-    struct ScriptResult {
+    struct THUNDER_API ScriptResult {
         std::vector<ItemResult> items;
         std::vector<int> succeeded;
         std::vector<int> failed;
