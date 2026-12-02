@@ -1,31 +1,35 @@
-# Development Setup Guide
+# Thunder Engine
 
-This guide provides instructions for configuring the environment to develop and run the Thunder Engine application in a development environment.
+High-performance native image processing engine written in C++23, built on OpenCV 4.4.0. Thunder Engine exposes a C ABI and compiles into a shared library (`libThunder.so`) designed for high-throughput batch and pipeline operations.
 
-## Prerequisites
+---
 
-- **Language:** C++23
-- **Python:** Required for running the code generation pipeline.
-- **OpenCV Version:** 4.4.0 (custom build) 
-- **OpenCV Modules:** `core`, `imgproc` 
+## Prerequisites & Environment Setup
 
-## Environment Setup
+- **Operating System:** Linux x86_64
+- **Language / Compiler:** C++23 compliant compiler (GCC 13+ or Clang 16+)
+- **Build System:** CMake 4.3 or newer
+- **Python:** Python 3.10+ 
+- **OpenCV Version:** 4.4.0 with modules: `core`, `imgproc`, `features2d`, `objdetect`, `photo`
 
-### 1. OpenCV Configuration
-The project is very depend on the specific version of OpenCV, so use the one defined in the project (4.4.0 as of now)
-1. Clone the OpenCV repository:
+---
+
+## OpenCV Configuration
+
+Thunder links against OpenCV 4.4.0. The build configuration in `CMakeLists.txt` looks for OpenCV under `vendor/opencv/lib64/cmake/opencv4`.
+
+A pre-built distribution of OpenCV 4.4.0 is already provided in `vendor/opencv/`.
+
+If you need to recompile OpenCV 4.4.0 from source:
 ```bash
-git clone https://github.com/opencv/opencv.git vendor/opencv
-cd vendor/opencv
+# From Thunder-master root
+git clone https://github.com/opencv/opencv.git vendor/opencv-src
+cd vendor/opencv-src
 git checkout 4.4.0
+mkdir build && cd build
 
-```
-
-
-2. Configure OpenCV build:
-```bash
 cmake -D CMAKE_BUILD_TYPE=Release \
-      -D CMAKE_INSTALL_PREFIX=/opt/thunder/opencv-4.4.0 \
+      -D CMAKE_INSTALL_PREFIX=$(pwd)/../../vendor/opencv \
       -D CMAKE_POSITION_INDEPENDENT_CODE=ON \
       -D CMAKE_CXX_FLAGS="-include cstdint" \
       -D BUILD_SHARED_LIBS=OFF \
@@ -46,21 +50,50 @@ cmake -D CMAKE_BUILD_TYPE=Release \
       -D WITH_ITT=OFF \
       -D WITH_LAPACK=OFF \
       -D OPENCV_GENERATE_PKGCONFIG=OFF \
-	   -D WITH_OPENCL=OFF \
-	   -D WITH_PTHREADS_PF=OFF \
+      -D WITH_OPENCL=OFF \
+      -D WITH_PTHREADS_PF=OFF \
       ..
-```
 
-3. Build it: 
-```bash
 cmake --build . --config Release -j"$(nproc)"
-cmake --install . --prefix PATH
+cmake --install .
 ```
-> NOTE: change PATH to the PATH of project/vendor/opencv
 
-### 2. Code Generation Tooling
-Thunder Engine utilizes a code generation pipeline to create the bridge between OpenCV and the Lua plugin SDK.
-Make sure you already have openCV compiled in the project, and you are using the version the project specified. 
-```shell
-python pipeline.py --opencv-tag 4.4.0 --header-root ../../vendor/opencv core imgproc
+---
+
+## Code Generation Tooling
+
+Thunder Engine provides an automated code generation pipeline to generate C++ wrappers from OpenCV headers:
+```bash
+cd tools/codegen
+python3 pipeline.py --opencv-tag 4.4.0 --header-root ../../vendor/opencv core imgproc
+```
+Generated sources are output to `src/generated/` and automatically detected during CMake builds.
+
+---
+
+## Compiling Thunder Engine
+
+To configure and compile `libThunder.so`:
+
+```bash
+# 1. Generate build files
+cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
+
+# 2. Compile the shared library
+cmake --build build -j"$(nproc)"
+```
+
+The output shared library is produced at:
+```
+build/libThunder.so
+```
+
+---
+
+## Exporting to Consumer Applications
+
+To use the compiled engine with consumer applications (such as Photo Processor):
+```bash
+# Copy library to consumer app's JNA native path
+cp build/libThunder.so PATH_TO_PHOTO_PROCESSOR/src/main/resources/linux-x86-64/
 ```
